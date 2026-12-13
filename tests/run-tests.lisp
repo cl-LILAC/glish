@@ -1,0 +1,33 @@
+;;;; run-tests.lisp — Master test runner for glish
+
+(require :asdf)
+
+(pushnew :glish-running-master-suite *features*)
+
+(let* ((root (make-pathname :name nil :type nil
+                            :defaults (merge-pathnames "../" *load-truename*)))
+       (asd (merge-pathnames "glish.asd" root)))
+  (asdf:load-asd asd)
+  (asdf:load-system "glish"))
+
+(glish.posix:load-posix-shim)
+
+(let ((results nil))
+  (flet ((run-suite (rel-path fn-pkg fn-name)
+           (let ((path (merge-pathnames rel-path *load-truename*)))
+             (load path)
+             (let* ((pkg (find-package fn-pkg))
+                    (sym (and pkg (find-symbol fn-name pkg))))
+               (if (and sym (fboundp sym))
+                   (push (cons rel-path (funcall sym)) results)
+                   ;; Self-running file that didn't exit(1)
+                   (push (cons rel-path t) results))))))
+    (run-suite "test-spawn.lisp"  "GLISH.TEST-SPAWN"  "RUN-SPAWN-TESTS")
+    (run-suite "test-parser.lisp" "GLISH.TEST-PARSER" "RUN-PARSER-TESTS")
+    (run-suite "test-eval.lisp"   "GLISH.TEST-EVAL"   "RUN-EVAL-TESTS"))
+  (let ((failed (remove-if #'cdr results)))
+    (format t "~&~%=== glish Master Suite Summary ===~%")
+    (dolist (r (nreverse results))
+      (format t "  ~A: ~A~%" (car r) (if (cdr r) "PASS" "FAIL")))
+    (when failed
+      (sb-ext:exit :code 1))))

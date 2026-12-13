@@ -13,6 +13,6 @@
      (:file "lexer")
      (:file "parser")
      (:file "env")
-     (:file "builtins")
      (:file "eval")
+     (:file "builtins")
      (:file "main")))))
