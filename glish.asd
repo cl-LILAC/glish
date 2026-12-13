@@ -1,0 +1,18 @@
+(asdf:defsystem "glish"
+  :description "Generix LIsp SHell — interactive POSIX/Bash-ergonomic Common Lisp shell"
+  :version "0.1.0"
+  :depends-on ("sb-posix" "sb-bsd-sockets")
+  :serial t
+  :components
+  ((:module "lisp"
+    :serial t
+    :components
+    ((:file "package")
+     (:file "posix-shim")
+     (:file "ast")
+     (:file "lexer")
+     (:file "parser")
+     (:file "env")
+     (:file "builtins")
+     (:file "eval")
+     (:file "main")))))
