@@ -35,8 +35,14 @@
 (define-builtin ":" (args state) 0)
 (define-builtin "false" (args state) 1)
 
+(defun octal-digit-val (c)
+  (and c (char<= #\0 c #\7) (- (char-code c) (char-code #\0))))
+
+(defun hex-digit-val (c)
+  (and c (digit-char-p c 16)))
+
 (defun unescape-backslash-string (str)
-  "Interpret standard echo -e / printf backslash escapes."
+  "Interpret standard echo -e / printf backslash escapes (including octal \\0NNN and \\xHH)."
   (with-output-to-string (out)
     (let ((len (length str))
           (i 0))
@@ -55,7 +61,22 @@
                          (#\e (write-char (code-char 27) out))
                          (#\f (write-char #\Page out))
                          (#\v (write-char (code-char 11) out))
-                         (#\0 (write-char #\Nul out))
+                         (#\x
+                          (let ((v 0) (cnt 0))
+                            (loop while (and (< cnt 2) (< i len) (hex-digit-val (char str i)))
+                                  do (setf v (+ (* v 16) (hex-digit-val (char str i))))
+                                     (incf i) (incf cnt))
+                            (if (> cnt 0)
+                                (write-char (code-char v) out)
+                                (progn (write-char #\\ out) (write-char #\x out)))))
+                         ((#\0 #\1 #\2 #\3 #\4 #\5 #\6 #\7)
+                          (let* ((max-extra (if (char= n #\0) 3 2))
+                                 (v (octal-digit-val n))
+                                 (cnt 0))
+                            (loop while (and (< cnt max-extra) (< i len) (octal-digit-val (char str i)))
+                                  do (setf v (+ (* v 8) (octal-digit-val (char str i))))
+                                     (incf i) (incf cnt))
+                            (write-char (code-char (logand v #xFF)) out)))
                          (otherwise
                           (write-char #\\ out)
                           (write-char n out))))

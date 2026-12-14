@@ -75,6 +75,7 @@
 
   ;; 1. Bash parity tests (core 80/20 constructs)
   (check-bash-parity "simple echo" "echo hello world")
+  (check-bash-parity "printf octal ANSI SGR" "printf '\\033[1;32m[OK]\\033[0m\\n'")
   (check-bash-parity "comma literal args" "echo mount -o rw,noatime -Wl,-rpath,/lib")
   (check-bash-parity "quotes & escapes" "echo 'a b' \"c d\" e\\ f")
   (check-bash-parity "vars & defaults" "X=hello; echo $X ${X:-fallback} ${UNSET:-fallback} ${#X}")

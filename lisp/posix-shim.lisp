@@ -142,7 +142,8 @@
     (when explicit-path (push explicit-path cands))
     (when (and env-path (> (length env-path) 0)) (push env-path cands))
     (when exe-path
-      (let* ((dir (make-pathname :name nil :type nil :defaults (pathname exe-path)))
+      (let* ((resolved (or (ignore-errors (truename exe-path)) (pathname exe-path)))
+             (dir (make-pathname :name nil :type nil :defaults resolved))
              (near (merge-pathnames "libglish_spawn.so" dir)))
         (push (namestring near) cands)))
     (push (namestring (merge-pathnames "build/libglish_spawn.so" *default-pathname-defaults*)) cands)
