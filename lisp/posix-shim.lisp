@@ -188,32 +188,54 @@
   "Allocate a NUL-terminated UTF-8 foreign string; caller must free with sb-alien:free-alien."
   (let* ((octets (sb-ext:string-to-octets str :external-format :utf-8 :null-terminate t))
          (len (length octets))
-         (mem (sb-alien:make-alien sb-alien:unsigned-char len)))
-    (loop for i from 0 below len
-          do (setf (sb-alien:deref mem i) (aref octets i)))
+         (mem (sb-alien:make-alien sb-alien:unsigned-char len))
+         (sap (sb-alien:alien-sap mem)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) octets)
+             (type fixnum len))
+    (loop for i fixnum from 0 below len
+          do (setf (sb-sys:sap-ref-8 sap i) (aref octets i)))
     mem))
 
 (defun alloc-c-string-array (strings)
-  "Allocate a NULL-terminated array of char* plus list of individual string allocations."
+  "Allocate a NULL-terminated array of char* backed by ONE contiguous UTF-8 alien buffer.
+Returns (values ptr-array byte-buffer); free both with FREE-C-STRING-ARRAY."
   (let* ((n (length strings))
-         (arr (sb-alien:make-alien sb-alien:system-area-pointer (1+ n)))
-         (strs nil))
-    (handler-case
-        (progn
-          (loop for s in strings
-                for i from 0
-                do (let ((cstr (alloc-c-string s)))
-                     (push cstr strs)
-                     (setf (sb-alien:deref arr i) (sb-alien:alien-sap cstr))))
-          (setf (sb-alien:deref arr n) (sb-sys:int-sap 0))
-          (values arr strs))
-      (error (e)
-        (dolist (c strs) (sb-alien:free-alien c))
-        (sb-alien:free-alien arr)
-        (error e)))))
+         (encoded (make-array n))
+         (total-bytes 0))
+    (declare (type fixnum n total-bytes))
+    (loop for s in strings
+          for i fixnum from 0
+          do (let ((octets (sb-ext:string-to-octets s :external-format :utf-8 :null-terminate t)))
+               (setf (svref encoded i) octets)
+               (incf total-bytes (length octets))))
+    (let ((arr nil)
+          (buf nil))
+      (handler-case
+          (progn
+            (setf arr (sb-alien:make-alien sb-alien:system-area-pointer (1+ n)))
+            (setf buf (sb-alien:make-alien sb-alien:unsigned-char (max 1 total-bytes)))
+            (let ((base-sap (sb-alien:alien-sap buf))
+                  (offset 0))
+              (declare (type fixnum offset))
+              (loop for i fixnum from 0 below n
+                    do (let* ((octets (svref encoded i))
+                              (olen (length octets)))
+                         (declare (type (simple-array (unsigned-byte 8) (*)) octets)
+                                  (type fixnum olen))
+                         (setf (sb-alien:deref arr i) (sb-sys:sap+ base-sap offset))
+                         (loop for j fixnum from 0 below olen
+                               do (setf (sb-sys:sap-ref-8 base-sap (+ offset j))
+                                        (aref octets j)))
+                         (incf offset olen)))
+              (setf (sb-alien:deref arr n) (sb-sys:int-sap 0)))
+            (values arr buf))
+        (error (e)
+          (when buf (sb-alien:free-alien buf))
+          (when arr (sb-alien:free-alien arr))
+          (error e))))))
 
-(defun free-c-string-array (arr strs)
-  (dolist (c strs) (sb-alien:free-alien c))
+(defun free-c-string-array (arr buf)
+  (when buf (sb-alien:free-alien buf))
   (when arr (sb-alien:free-alien arr)))
 
 ;;; Open flag decoding
@@ -242,14 +264,14 @@
   (let* ((argv-list (coerce argv 'list))
          (env-list (when env (coerce env 'list)))
          (n-act (length fd-actions))
-         (argv-arr nil) (argv-strs nil)
-         (env-arr nil)  (env-strs nil)
+         (argv-arr nil) (argv-buf nil)
+         (env-arr nil)  (env-buf nil)
          (act-arr nil)  (act-strs nil))
     (unwind-protect
          (progn
-           (multiple-value-setq (argv-arr argv-strs) (alloc-c-string-array argv-list))
+           (multiple-value-setq (argv-arr argv-buf) (alloc-c-string-array argv-list))
            (when env-list
-             (multiple-value-setq (env-arr env-strs) (alloc-c-string-array env-list)))
+             (multiple-value-setq (env-arr env-buf) (alloc-c-string-array env-list)))
            (when (> n-act 0)
              (setf act-arr (sb-alien:make-alien glish-fd-action n-act))
              (loop for act in fd-actions
@@ -296,8 +318,8 @@
                       (or act-arr (sb-alien:sap-alien (sb-sys:int-sap 0) (* glish-fd-action)))
                       n-act)))
              (check-rc rc "posix_spawn")))
-      (free-c-string-array argv-arr argv-strs)
-      (free-c-string-array env-arr env-strs)
+      (free-c-string-array argv-arr argv-buf)
+      (free-c-string-array env-arr env-buf)
       (dolist (c act-strs) (sb-alien:free-alien c))
       (when act-arr (sb-alien:free-alien act-arr)))))
 

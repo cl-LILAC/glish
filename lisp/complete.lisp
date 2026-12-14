@@ -133,7 +133,7 @@
                  (when (and (>= (length pname) (length up))
                             (string= pname up :end1 (length up)))
                    (push (concatenate 'string (string-downcase pname) ":") cands))))))))
-      (let ((sorted (sort (delete-duplicates cands :test #'string=) #'string<)))
+      (let ((sorted (sort (glish.eval:dedup-strings cands) #'string<)))
         (make-completion-result :start start :end cursor
                                 :candidates sorted
                                 :common-prefix (compute-common-prefix sorted)
@@ -171,7 +171,7 @@
                             (string= k var-prefix :end1 (length var-prefix)))
                    (push (concatenate 'string prefix-str k (if braced-p "}" "")) cands)))
                (glish.env::shell-vars-table state)))
-    (let ((sorted (sort (delete-duplicates cands :test #'string=) #'string<)))
+    (let ((sorted (sort (glish.eval:dedup-strings cands) #'string<)))
       (make-completion-result :start word-start :end cursor
                               :candidates sorted
                               :common-prefix (compute-common-prefix sorted)
@@ -200,22 +200,12 @@
                  (when (and (>= (length k) plen) (string= k prefix :end1 plen))
                    (push k cands)))
                (glish.env:shell-functions state)))
-    ;; Executables in PATH
-    (let ((path-str (or (and state (glish.env:shell-var state "PATH"))
-                        (glish.posix:shell-getenv "PATH")
-                        "/usr/local/bin:/usr/bin:/bin")))
-      (loop with s = 0
-            with len = (length path-str)
-            while (<= s len)
-            do (let* ((colon (position #\: path-str :start s))
-                      (dir (subseq path-str s (or colon len))))
-                 (when (> (length dir) 0)
-                   (dolist (entry (glish.eval::list-dir-entries dir))
-                     (when (and (>= (length entry) plen)
-                                (string= entry prefix :end1 plen))
-                       (push entry cands))))
-                 (if colon (setf s (1+ colon)) (return)))))
-    (let ((sorted (sort (delete-duplicates cands :test #'string=) #'string<)))
+    ;; Executables in PATH (served from cached $PATH table — zero opendir/readdir on Tab!)
+    (dolist (entry (glish.builtins:path-command-names state))
+      (when (and (>= (length entry) plen)
+                 (string= entry prefix :end1 plen))
+        (push entry cands)))
+    (let ((sorted (sort (glish.eval:dedup-strings cands) #'string<)))
       (make-completion-result :start word-start :end cursor
                               :candidates sorted
                               :common-prefix (compute-common-prefix sorted)

@@ -14,7 +14,8 @@
 (defstruct history-store
   (file-path   nil)
   (entries     (make-array 64 :adjustable t :fill-pointer 0))
-  (max-entries 10000 :type integer))
+  (max-entries 10000 :type integer)
+  (revision    0     :type fixnum))
 
 (defun unix-timestamp-now ()
   (- (get-universal-time) 2208988800))
@@ -90,8 +91,18 @@
       (let ((entry (make-history-entry :ts (unix-timestamp-now)
                                        :cwd (or cwd "")
                                        :rc (or rc 0)
-                                       :cmd trimmed)))
-        (vector-push-extend entry vec)
+                                       :cmd trimmed))
+            (cap (history-store-max-entries store)))
+        (when (> cap 0)
+          (if (< len cap)
+              (vector-push-extend entry vec)
+              (let ((drop (1+ (- len cap))))
+                (replace vec vec :start1 0 :start2 drop :end2 len)
+                (loop for i from (1- cap) below len
+                      do (setf (aref vec i) nil))
+                (setf (fill-pointer vec) (1- cap))
+                (vector-push-extend entry vec))))
+        (incf (history-store-revision store))
         (let ((path (history-store-file-path store)))
           (when path
             (handler-case
@@ -135,19 +146,26 @@ Returns (values entry index) or (values nil nil)."
   (when (or (null store) (null query))
     (return-from search-history-substring (values nil nil)))
   (let* ((vec (history-store-entries store))
-         (q (string-downcase query))
-         (seen (make-hash-table :test #'equal))
+         (empty-q (zerop (length query)))
+         (seen-ht (when (> skip 8) (make-hash-table :test #'equal :size (+ skip 8))))
+         (seen-list nil)
          (hits 0))
     (loop for i from (1- (length vec)) downto 0
           for entry = (aref vec i)
           for cmd = (history-entry-cmd entry)
-          when (and (not (gethash cmd seen))
-                    (or (zerop (length q))
-                        (search q (string-downcase cmd))))
-            do (setf (gethash cmd seen) t)
-               (if (= hits skip)
-                   (return (values entry i))
-                   (incf hits))
+          when (or empty-q (search query cmd :test #'char-equal))
+            do (let ((dup-p (cond
+                              ((zerop skip) nil)
+                              (seen-ht (gethash cmd seen-ht))
+                              (t (member cmd seen-list :test #'string=)))))
+                 (unless dup-p
+                   (if (= hits skip)
+                       (return (values entry i))
+                       (progn
+                         (if seen-ht
+                             (setf (gethash cmd seen-ht) t)
+                             (push cmd seen-list))
+                         (incf hits)))))
           finally (return (values nil nil)))))
 
 (defun recent-history (store &optional (count 50))

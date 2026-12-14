@@ -58,7 +58,7 @@
     (setf glish.history::*active-history* history)
     (loop
       (glish.jobs:notify-completed-jobs *error-output*)
-      (multiple-value-bind (src status new-lisp-mode-p)
+      (multiple-value-bind (src status new-lisp-mode-p cached-ast ast-cached-p)
           (glish.editor:read-interactive-line state history :lisp-mode-p lisp-mode-p)
         (setf lisp-mode-p new-lisp-mode-p)
         (case status
@@ -72,9 +72,15 @@
                (let* ((t0 (get-internal-real-time))
                       (rc
                         (handler-case
-                            (if lisp-mode-p
-                                (eval-lisp-repl-line src state)
-                                (eval-string src state))
+                            (cond
+                              (lisp-mode-p
+                               (eval-lisp-repl-line src state))
+                              (ast-cached-p
+                               (if cached-ast
+                                   (eval-ast cached-ast state)
+                                   (glish.env:shell-last-status state)))
+                              (t
+                               (eval-string src state)))
                           (glish.eval:shell-exit-signal (sig)
                             (return (glish.eval:shell-exit-signal-code sig)))
                           (glish.ast:glish-parse-error (e)
@@ -97,29 +103,281 @@
                  (when (glish.env:shell-exit-requested-p state)
                    (return (glish.env:shell-exit-code state))))))))))))
 
+(defconstant +stdin-lambda-char+ (code-char #x03BB))
+
+(defstruct stdin-scan-state
+  (in-sq              nil)
+  (in-ansi-sq         nil)
+  (in-dq              nil)
+  (paren-depth        0   :type fixnum)
+  (lisp-depth         0   :type fixnum)
+  (lisp-block-comment 0   :type fixnum)
+  (in-lisp-str        nil)
+  (in-lisp-bar        nil)
+  (heredocs           nil :type list)
+  (trailing-bs        nil))
+
+(defun reset-stdin-scan-state (st)
+  (setf (stdin-scan-state-in-sq st) nil
+        (stdin-scan-state-in-ansi-sq st) nil
+        (stdin-scan-state-in-dq st) nil
+        (stdin-scan-state-paren-depth st) 0
+        (stdin-scan-state-lisp-depth st) 0
+        (stdin-scan-state-lisp-block-comment st) 0
+        (stdin-scan-state-in-lisp-str st) nil
+        (stdin-scan-state-in-lisp-bar st) nil
+        (stdin-scan-state-heredocs st) nil
+        (stdin-scan-state-trailing-bs st) nil)
+  st)
+
+(defun stdin-scan-balanced-p (st)
+  "Return T when ST has no obviously unclosed quotes, parens, Lisp forms, heredocs, or line continuations."
+  (and (not (stdin-scan-state-in-sq st))
+       (not (stdin-scan-state-in-ansi-sq st))
+       (not (stdin-scan-state-in-dq st))
+       (zerop (stdin-scan-state-paren-depth st))
+       (zerop (stdin-scan-state-lisp-depth st))
+       (zerop (stdin-scan-state-lisp-block-comment st))
+       (not (stdin-scan-state-in-lisp-str st))
+       (not (stdin-scan-state-in-lisp-bar st))
+       (null (stdin-scan-state-heredocs st))
+       (not (stdin-scan-state-trailing-bs st))))
+
+(defun lisp-trigger-advance (line i len)
+  "If LINE at I starts ,(, λ(, ,@(, or λ@(, return index after '('; else NIL."
+  (let ((c (char line i)))
+    (when (or (char= c #\,) (char= c +stdin-lambda-char+))
+      (cond
+        ((and (< (1+ i) len) (char= (char line (1+ i)) #\())
+         (+ i 2))
+        ((and (< (+ i 2) len)
+              (char= (char line (1+ i)) #\@)
+              (char= (char line (+ i 2)) #\())
+         (+ i 3))
+        (t nil)))))
+
+(defun parse-heredoc-delim-at (line start len)
+  "Parse heredoc delimiter starting just after '<<' at START.
+Returns (values delim-or-nil strip-tabs-p next-index)."
+  (let ((j start)
+        (strip-tabs-p nil))
+    (when (and (< j len) (char= (char line j) #\-))
+      (setf strip-tabs-p t)
+      (incf j))
+    (loop while (and (< j len) (member (char line j) '(#\Space #\Tab)))
+          do (incf j))
+    (let ((out (make-string-output-stream)))
+      (loop while (< j len)
+            do (let ((c (char line j)))
+                 (cond
+                   ((member c '(#\Space #\Tab #\; #\| #\& #\( #\) #\< #\> #\#))
+                    (return))
+                   ((char= c #\')
+                    (incf j)
+                    (loop while (and (< j len) (char/= (char line j) #\'))
+                          do (write-char (char line j) out) (incf j))
+                    (when (< j len) (incf j)))
+                   ((char= c #\")
+                    (incf j)
+                    (loop while (and (< j len) (char/= (char line j) #\"))
+                          do (write-char (char line j) out) (incf j))
+                    (when (< j len) (incf j)))
+                   ((and (char= c #\\) (< (1+ j) len))
+                    (incf j)
+                    (write-char (char line j) out)
+                    (incf j))
+                   (t
+                    (write-char c out)
+                    (incf j)))))
+      (let ((delim (get-output-stream-string out)))
+        (values (when (> (length delim) 0) delim) strip-tabs-p j)))))
+
+(defun scan-stdin-line (st line)
+  "Incrementally update STDIN-SCAN-STATE ST by scanning only the newly read LINE in O(length LINE)."
+  ;; Active heredoc body consumes raw lines until delimiter matches
+  (when (stdin-scan-state-heredocs st)
+    (let* ((front (first (stdin-scan-state-heredocs st)))
+           (delim (car front))
+           (strip-tabs-p (cdr front))
+           (cand (if strip-tabs-p (string-left-trim '(#\Tab) line) line)))
+      (when (string= cand delim)
+        (pop (stdin-scan-state-heredocs st))))
+    (return-from scan-stdin-line st))
+  (setf (stdin-scan-state-trailing-bs st) nil)
+  (let ((i 0)
+        (len (length line))
+        (word-start-p t))
+    (declare (type fixnum i len))
+    (loop while (< i len)
+          do (let ((c (char line i)))
+               (cond
+                 ;; Inside quasiquote Lisp expression
+                 ((> (stdin-scan-state-lisp-depth st) 0)
+                  (cond
+                    ((> (stdin-scan-state-lisp-block-comment st) 0)
+                     (cond
+                       ((and (char= c #\#) (< (1+ i) len) (char= (char line (1+ i)) #\|))
+                        (incf (stdin-scan-state-lisp-block-comment st))
+                        (incf i 2))
+                       ((and (char= c #\|) (< (1+ i) len) (char= (char line (1+ i)) #\#))
+                        (decf (stdin-scan-state-lisp-block-comment st))
+                        (incf i 2))
+                       (t (incf i))))
+                    ((stdin-scan-state-in-lisp-str st)
+                     (cond
+                       ((char= c #\\) (incf i (if (< (1+ i) len) 2 1)))
+                       ((char= c #\") (setf (stdin-scan-state-in-lisp-str st) nil) (incf i))
+                       (t (incf i))))
+                    ((stdin-scan-state-in-lisp-bar st)
+                     (cond
+                       ((char= c #\\) (incf i (if (< (1+ i) len) 2 1)))
+                       ((char= c #\|) (setf (stdin-scan-state-in-lisp-bar st) nil) (incf i))
+                       (t (incf i))))
+                    (t
+                     (cond
+                       ((char= c #\;) (return))
+                       ((char= c #\") (setf (stdin-scan-state-in-lisp-str st) t) (incf i))
+                       ((char= c #\|) (setf (stdin-scan-state-in-lisp-bar st) t) (incf i))
+                       ((and (char= c #\#) (< (1+ i) len) (char= (char line (1+ i)) #\|))
+                        (incf (stdin-scan-state-lisp-block-comment st))
+                        (incf i 2))
+                       ((and (char= c #\#) (< (1+ i) len) (char= (char line (1+ i)) #\\))
+                        (incf i (min (- len i) 3)))
+                       ((char= c #\() (incf (stdin-scan-state-lisp-depth st)) (incf i))
+                       ((char= c #\)) (decf (stdin-scan-state-lisp-depth st)) (incf i))
+                       (t (incf i))))))
+                 ;; Single-quoted string
+                 ((stdin-scan-state-in-sq st)
+                  (when (char= c #\')
+                    (setf (stdin-scan-state-in-sq st) nil))
+                  (incf i))
+                 ;; $'...' ANSI-C quoted string
+                 ((stdin-scan-state-in-ansi-sq st)
+                  (cond
+                    ((char= c #\\) (incf i (if (< (1+ i) len) 2 1)))
+                    ((char= c #\') (setf (stdin-scan-state-in-ansi-sq st) nil) (incf i))
+                    (t (incf i))))
+                 ;; Double-quoted string (supports nested ,(...) / λ(...))
+                 ((stdin-scan-state-in-dq st)
+                  (let ((next-lisp (lisp-trigger-advance line i len)))
+                    (cond
+                      ((char= c #\\)
+                       (if (< (1+ i) len)
+                           (incf i 2)
+                           (progn (setf (stdin-scan-state-trailing-bs st) t) (incf i))))
+                      ((char= c #\") (setf (stdin-scan-state-in-dq st) nil) (incf i))
+                      (next-lisp
+                       (setf (stdin-scan-state-lisp-depth st) 1
+                             i next-lisp))
+                      (t (incf i)))))
+                 ;; Normal shell mode
+                 (t
+                  (let ((next-lisp (lisp-trigger-advance line i len)))
+                    (cond
+                      ((member c '(#\Space #\Tab #\Return))
+                       (setf word-start-p t)
+                       (incf i))
+                      ((and word-start-p (char= c #\#))
+                       (return))
+                      ((char= c #\\)
+                       (if (< (1+ i) len)
+                           (progn (setf word-start-p nil) (incf i 2))
+                           (progn (setf (stdin-scan-state-trailing-bs st) t) (incf i))))
+                      ((and (char= c #\$) (< (1+ i) len) (char= (char line (1+ i)) #\'))
+                       (setf (stdin-scan-state-in-ansi-sq st) t
+                             word-start-p nil)
+                       (incf i 2))
+                      ((char= c #\')
+                       (setf (stdin-scan-state-in-sq st) t
+                             word-start-p nil)
+                       (incf i))
+                      ((char= c #\")
+                       (setf (stdin-scan-state-in-dq st) t
+                             word-start-p nil)
+                       (incf i))
+                      (next-lisp
+                       (setf (stdin-scan-state-lisp-depth st) 1
+                             word-start-p nil
+                             i next-lisp))
+                      ((char= c #\()
+                       (incf (stdin-scan-state-paren-depth st))
+                       (setf word-start-p t)
+                       (incf i))
+                      ((char= c #\))
+                       (when (> (stdin-scan-state-paren-depth st) 0)
+                         (decf (stdin-scan-state-paren-depth st)))
+                       (setf word-start-p t)
+                       (incf i))
+                      ((and (char= c #\<)
+                            (< (1+ i) len)
+                            (char= (char line (1+ i)) #\<)
+                            (not (and (< (+ i 2) len) (char= (char line (+ i 2)) #\<)))
+                            (zerop (stdin-scan-state-paren-depth st)))
+                       (multiple-value-bind (delim strip-p next-j)
+                           (parse-heredoc-delim-at line (+ i 2) len)
+                         (when delim
+                           (setf (stdin-scan-state-heredocs st)
+                                 (nconc (stdin-scan-state-heredocs st)
+                                        (list (cons delim strip-p)))))
+                         (setf word-start-p nil
+                               i next-j)))
+                      ((member c '(#\; #\| #\&))
+                       (setf word-start-p t)
+                       (incf i))
+                      (t
+                       (setf word-start-p nil)
+                       (incf i)))))))))
+  st)
+
+(defun join-accumulated-lines (rev-lines)
+  "Join reversed list of lines with trailing newlines in a single O(total-chars) pass."
+  (let* ((ordered (reverse rev-lines))
+         (total (loop for l in ordered sum (1+ (length l))))
+         (out (make-string total))
+         (pos 0))
+    (declare (type fixnum total pos))
+    (dolist (l ordered out)
+      (let ((llen (length l)))
+        (replace out l :start1 pos)
+        (incf pos llen)
+        (setf (char out pos) #\Newline)
+        (incf pos)))))
+
 (defun run-noninteractive-stdin (state)
-  "Line-oriented reader when stdin is piped/non-TTY."
-  (let ((buf (make-string-output-stream)))
+  "Line-oriented reader when stdin is piped/non-TTY.
+Tracks incremental lexical nesting per line so multi-line Lisp forms, quotes, parens,
+and heredocs avoid O(L^2) copying and re-parsing."
+  (let ((acc-lines nil)
+        (scan (make-stdin-scan-state)))
     (loop
       (let ((line (read-line *standard-input* nil :eof)))
         (when (eq line :eof)
           (return (glish.env:shell-last-status state)))
-        (write-line line buf)
-        (let ((src (get-output-stream-string buf)))
-          (handler-case
-              (progn
-                (eval-string src state)
-                (when (glish.env:shell-exit-requested-p state)
-                  (return (glish.env:shell-exit-code state))))
-            (glish.ast:incomplete-input-error ()
-              (write-string src buf))
-            (glish.eval:shell-exit-signal (sig)
-              (return (glish.eval:shell-exit-signal-code sig)))
-            (glish.ast:glish-parse-error (e)
-              (format *error-output* "glish: parse error: ~A~%"
-                      (glish.ast:parse-error-message e)))
-            (error (e)
-              (format *error-output* "glish: error: ~A~%" e))))))))
+        (push line acc-lines)
+        (scan-stdin-line scan line)
+        (when (stdin-scan-balanced-p scan)
+          (let ((src (join-accumulated-lines acc-lines)))
+            (handler-case
+                (progn
+                  (eval-string src state)
+                  (setf acc-lines nil)
+                  (reset-stdin-scan-state scan)
+                  (when (glish.env:shell-exit-requested-p state)
+                    (return (glish.env:shell-exit-code state))))
+              (glish.ast:incomplete-input-error ()
+                ;; Shell keyword nesting (if/for/while/case/trailing pipe): keep acc-lines as-is
+                nil)
+              (glish.eval:shell-exit-signal (sig)
+                (return (glish.eval:shell-exit-signal-code sig)))
+              (glish.ast:glish-parse-error (e)
+                (setf acc-lines nil)
+                (reset-stdin-scan-state scan)
+                (format *error-output* "glish: parse error: ~A~%"
+                        (glish.ast:parse-error-message e)))
+              (error (e)
+                (setf acc-lines nil)
+                (reset-stdin-scan-state scan)
+                (format *error-output* "glish: error: ~A~%" e)))))))))
 
 (defun run-script-file (path args)
   (let* ((state (glish.env:make-shell-state :script-name path :positional-params args))

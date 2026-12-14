@@ -270,6 +270,7 @@
    #:shell-continue-signal
    #:shell-continue-signal-levels
    #:write-for-pipe
+   #:dedup-strings
    #:expand-word
    #:expand-words
    #:glob-match-p
@@ -284,6 +285,11 @@
    #:find-builtin
    #:define-builtin
    #:builtin-names
+   #:*path-cache-rebuilds*
+   #:invalidate-path-cache
+   #:find-in-path
+   #:command-in-path-p
+   #:path-command-names
    ;; Lisp-friendly pipeline helpers re-exported to glish & glish-user
    #:lines
    #:slurp
@@ -333,6 +339,8 @@
    #:history-entry-cmd
    #:history-store
    #:make-history-store
+   #:history-store-max-entries
+   #:history-store-revision
    #:history-entries
    #:history-file-path
    #:default-history-path

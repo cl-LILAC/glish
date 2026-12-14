@@ -59,7 +59,14 @@
    (exit-code
     :initarg :exit-code
     :initform 0
-    :accessor shell-exit-code)))
+    :accessor shell-exit-code)
+   (env-cache
+    :initform nil
+    :accessor shell-env-cache)))
+
+(defmethod (setf shell-cwd) :after (val (state shell-state))
+  (declare (ignore val))
+  (setf (shell-env-cache state) nil))
 
 (defun copy-string-hash-table (ht)
   (let ((copy (make-hash-table :test #'equal :size (max 16 (hash-table-count ht)))))
@@ -72,6 +79,7 @@
     (setf (shell-cwd state) dir)
     (setf (gethash "PWD" (shell-vars-table state)) dir)
     (setf (gethash "PWD" (shell-exported-table state)) t)
+    (setf (shell-env-cache state) nil)
     dir))
 
 (defun make-shell-state (&key (inherit-env t) (script-name "glish") positional-params)
@@ -156,6 +164,8 @@
         (setf (gethash name (shell-vars-table state)) str-val))
     (when export-p
       (setf (gethash name (shell-exported-table state)) t))
+    (when (or export-p (gethash name (shell-exported-table state)))
+      (setf (shell-env-cache state) nil))
     str-val))
 
 (defun unset-shell-var (state name)
@@ -166,6 +176,7 @@
         (progn
           (remhash name (shell-vars-table state))
           (remhash name (shell-exported-table state)))))
+  (setf (shell-env-cache state) nil)
   t)
 
 (defun export-shell-var (state name &optional (value nil value-supplied-p))
@@ -173,6 +184,7 @@
   (when value-supplied-p
     (set-shell-var state name value))
   (setf (gethash name (shell-exported-table state)) t)
+  (setf (shell-env-cache state) nil)
   t)
 
 (defun local-shell-var (state name &optional (value nil value-supplied-p))
@@ -195,21 +207,47 @@
 (defun exported-env-list (state &optional overrides)
   "Build a fresh list of \"KEY=VALUE\" strings for spawning child processes.
 OVERRIDES is an optional alist of (NAME . VALUE) temporary command-prefix bindings."
-  (let ((merged (make-hash-table :test #'equal)))
-    (maphash (lambda (k exported-p)
-               (when exported-p
-                 (multiple-value-bind (v present-p) (shell-var state k)
-                   (when present-p
-                     (setf (gethash k merged) v)))))
-             (shell-exported-table state))
-    (dolist (pair overrides)
-      (setf (gethash (car pair) merged)
-            (if (stringp (cdr pair)) (cdr pair) (princ-to-string (cdr pair)))))
-    (let ((result nil))
-      (maphash (lambda (k v)
-                 (push (concatenate 'string k "=" v) result))
-               merged)
-      result)))
+  (cond
+    ((and (null overrides) (null (shell-local-scopes state)))
+     (let ((cached (shell-env-cache state)))
+       (unless cached
+         (let ((result nil))
+           (maphash (lambda (k exported-p)
+                      (when exported-p
+                        (multiple-value-bind (v present-p) (shell-var state k)
+                          (when present-p
+                            (push (concatenate 'string k "=" v) result)))))
+                    (shell-exported-table state))
+           (setf cached result
+                 (shell-env-cache state) result)))
+       (copy-list cached)))
+    ((null overrides)
+     (let ((result nil))
+       (maphash (lambda (k exported-p)
+                  (when exported-p
+                    (multiple-value-bind (v present-p) (shell-var state k)
+                      (when present-p
+                        (push (concatenate 'string k "=" v) result)))))
+                (shell-exported-table state))
+       result))
+    (t
+     (let ((merged (make-hash-table :test #'equal
+                                    :size (+ (hash-table-count (shell-exported-table state))
+                                             (length overrides) 8))))
+       (maphash (lambda (k exported-p)
+                  (when exported-p
+                    (multiple-value-bind (v present-p) (shell-var state k)
+                      (when present-p
+                        (setf (gethash k merged) v)))))
+                (shell-exported-table state))
+       (dolist (pair overrides)
+         (setf (gethash (car pair) merged)
+               (if (stringp (cdr pair)) (cdr pair) (princ-to-string (cdr pair)))))
+       (let ((result nil))
+         (maphash (lambda (k v)
+                    (push (concatenate 'string k "=" v) result))
+                  merged)
+         result)))))
 
 ;;; Aliases & Functions
 

@@ -39,7 +39,15 @@
   (result          nil)
   (eof-p           nil)
   (aborted-p       nil)
-  (needs-clear-p   nil))
+  (needs-clear-p   nil)
+  ;; Cached autosuggestion & pre-parsed AST (eliminates redundant history scans & double-parse on Enter)
+  (sugg-cache-store nil)
+  (sugg-cache-rev   -1    :type fixnum)
+  (sugg-cache-len   -1    :type fixnum)
+  (sugg-cache-text  nil)
+  (sugg-cache-value nil)
+  (parsed-ast       nil)
+  (parsed-text      nil))
 
 (defun editor-text (ed) (editor-state-text ed))
 (defun editor-cursor (ed) (editor-state-cursor ed))
@@ -335,7 +343,9 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
 ;;; Autosuggestion & Completeness Checking
 
 (defun editor-suggestion (ed)
-  "Return Fish-style ghost autosuggestion suffix for ED, or NIL."
+  "Return Fish-style ghost autosuggestion suffix for ED, or NIL.
+Caches (store, revision, history-len, buffer-text) -> suggestion so cursor-only
+movements and repeated frame renders do not rescan history."
   (let ((txt (editor-state-text ed))
         (cur (editor-state-cursor ed))
         (store (editor-state-history ed)))
@@ -344,13 +354,27 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
                (= cur (length txt))
                (not (find #\Newline txt))
                (not (editor-state-search-mode-p ed)))
-      (multiple-value-bind (entry idx) (glish.history:search-history-prefix store txt)
-        (declare (ignore idx))
-        (when entry
-          (let ((cmd (glish.history:history-entry-cmd entry)))
-            (when (and (> (length cmd) (length txt))
-                       (not (find #\Newline cmd)))
-              (subseq cmd (length txt)))))))))
+      (let ((rev (glish.history:history-store-revision store))
+            (hlen (length (glish.history:history-entries store))))
+        (when (and (eq store (editor-state-sugg-cache-store ed))
+                   (= rev (editor-state-sugg-cache-rev ed))
+                   (= hlen (editor-state-sugg-cache-len ed))
+                   (equal txt (editor-state-sugg-cache-text ed)))
+          (return-from editor-suggestion (editor-state-sugg-cache-value ed)))
+        (let ((sugg
+                (multiple-value-bind (entry idx) (glish.history:search-history-prefix store txt)
+                  (declare (ignore idx))
+                  (when entry
+                    (let ((cmd (glish.history:history-entry-cmd entry)))
+                      (when (and (> (length cmd) (length txt))
+                                 (not (find #\Newline cmd)))
+                        (subseq cmd (length txt))))))))
+          (setf (editor-state-sugg-cache-store ed) store
+                (editor-state-sugg-cache-rev ed) rev
+                (editor-state-sugg-cache-len ed) hlen
+                (editor-state-sugg-cache-text ed) txt
+                (editor-state-sugg-cache-value ed) sugg)
+          sugg)))))
 
 (defun lisp-buffer-incomplete-p (text)
   "Return T if TEXT in λ> REPL mode has an unclosed S-expression, string, or block comment."
@@ -409,11 +433,23 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
 (defun input-incomplete-p (ed)
   (let ((txt (editor-state-text ed)))
     (if (editor-state-lisp-mode-p ed)
-        (lisp-buffer-incomplete-p txt)
+        (progn
+          (setf (editor-state-parsed-ast ed) nil
+                (editor-state-parsed-text ed) nil)
+          (lisp-buffer-incomplete-p txt))
         (handler-case
-            (progn (glish.parser:parse-input txt) nil)
-          (glish.ast:incomplete-input-error () t)
-          (glish.ast:glish-parse-error () nil)))))
+            (let ((ast (glish.parser:parse-input txt)))
+              (setf (editor-state-parsed-ast ed) ast
+                    (editor-state-parsed-text ed) txt)
+              nil)
+          (glish.ast:incomplete-input-error ()
+            (setf (editor-state-parsed-ast ed) nil
+                  (editor-state-parsed-text ed) nil)
+            t)
+          (glish.ast:glish-parse-error ()
+            (setf (editor-state-parsed-ast ed) nil
+                  (editor-state-parsed-text ed) nil)
+            nil)))))
 
 ;;; History navigation
 
@@ -821,7 +857,7 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
       (not (null (glish.builtins:find-builtin name)))
       (and state (not (null (glish.env:shell-alias state name))))
       (and state (not (null (glish.env:shell-function state name))))
-      (not (null (glish.builtins::find-in-path name state)))))
+      (glish.builtins:command-in-path-p name state)))
 
 (defun highlight-spans (text state &key lisp-mode-p)
   "Compute non-overlapping syntax highlight spans (start end style) for TEXT."
@@ -1240,9 +1276,15 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
              (when (and *emit-osc-p* (not (editor-state-eof-p ed)) (not (editor-state-aborted-p ed)))
                (tty-write out-fd (format nil "~C]133;C~C\\" esc esc)))
              (cond
-               ((editor-state-eof-p ed)     (values nil :eof (editor-state-lisp-mode-p ed)))
-               ((editor-state-aborted-p ed) (values nil :abort (editor-state-lisp-mode-p ed)))
-               (t                           (values (editor-state-result ed) :ok (editor-state-lisp-mode-p ed)))))
+               ((editor-state-eof-p ed)     (values nil :eof (editor-state-lisp-mode-p ed) nil nil))
+               ((editor-state-aborted-p ed) (values nil :abort (editor-state-lisp-mode-p ed) nil nil))
+               (t
+                (let* ((res (editor-state-result ed))
+                       (cached-p (and (not (editor-state-lisp-mode-p ed))
+                                      (equal (editor-state-parsed-text ed) res))))
+                  (values res :ok (editor-state-lisp-mode-p ed)
+                          (when cached-p (editor-state-parsed-ast ed))
+                          cached-p)))))
         ;; Always disable Kitty keys, bracketed paste, and restore raw termios
         (ignore-errors (tty-write out-fd (format nil "~C[<u~C[?2004l" esc esc)))
         (ignore-errors (glish.posix:tty-raw-leave tty-fd raw-handle))))))

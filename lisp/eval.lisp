@@ -10,6 +10,9 @@
   "Input for the current Lisp pipeline stage: a Lisp object from an upstream Lisp stage,
 a readable character stream from an upstream external stage, or NIL.")
 
+(defvar *pipe-input-fd* nil
+  "When non-NIL, OS read file descriptor backing *PIPE-INPUT* for external child commands.")
+
 (defvar *pipe-output-stream* nil
   "When non-NIL, overrides *STANDARD-OUTPUT* for builtins and Lisp pipeline stages.")
 
@@ -78,68 +81,115 @@ a readable character stream from an upstream external stage, or NIL.")
     ((pathnamep value) (namestring value))
     (t (princ-to-string value))))
 
+;;; O(N) string deduplication
+
+(defun dedup-strings (strings)
+  "Remove duplicate strings in O(N) time using an EQUAL hash table, preserving first-seen order."
+  (let ((seen (make-hash-table :test #'equal :size (max 16 (length strings))))
+        (out nil))
+    (dolist (s strings (nreverse out))
+      (unless (gethash s seen)
+        (setf (gethash s seen) t)
+        (push s out)))))
+
 ;;; Glob pattern matching & filesystem expansion
 
+(defun %match-glob-class (pattern pidx p-end ch)
+  "Match bracket expression starting at PIDX (just after '[').
+Returns (values matched-p next-p) or (values NIL NIL) if unclosed."
+  (declare (type string pattern)
+           (type fixnum pidx p-end)
+           (type character ch))
+  (let ((neg nil)
+        (matched nil)
+        (i pidx))
+    (declare (type fixnum i))
+    (when (and (< i p-end)
+               (let ((c (char pattern i)))
+                 (or (char= c #\!) (char= c #\^))))
+      (setf neg t)
+      (incf i))
+    (let ((first-pos i))
+      (declare (type fixnum first-pos))
+      (loop while (< i p-end)
+            do (let ((c (char pattern i)))
+                 (when (and (char= c #\]) (> i first-pos))
+                   (return-from %match-glob-class
+                     (values (if neg (not matched) matched) (1+ i))))
+                 (if (and (< (+ i 2) p-end)
+                          (char= (char pattern (1+ i)) #\-)
+                          (char/= (char pattern (+ i 2)) #\]))
+                     (let ((hi (char pattern (+ i 2))))
+                       (when (and (char<= c ch) (char<= ch hi))
+                         (setf matched t))
+                       (incf i 3))
+                     (progn
+                       (when (char= c ch)
+                         (setf matched t))
+                       (incf i))))))
+    ;; Unclosed '[' — treat literally
+    (values nil nil)))
+
+(defun %glob-match-range-p (pattern p-start p-end text t-start t-end)
+  "Iterative two-pointer O(P*T) glob matcher on PATTERN[P-START..P-END) vs TEXT[T-START..T-END)."
+  (declare (type string pattern text)
+           (type fixnum p-start p-end t-start t-end))
+  (let ((p p-start)
+        (ti t-start)
+        (star-p -1)
+        (star-t 0))
+    (declare (type fixnum p ti star-p star-t))
+    (loop while (< ti t-end)
+          do (cond
+               ((and (< p p-end) (char= (char pattern p) #\*))
+                ;; Collapse consecutive '*'
+                (loop while (and (< p p-end) (char= (char pattern p) #\*))
+                      do (incf p))
+                (when (= p p-end)
+                  (return-from %glob-match-range-p t))
+                (setf star-p p
+                      star-t ti))
+               ((and (< p p-end) (char= (char pattern p) #\?))
+                (incf p)
+                (incf ti))
+               ((and (< p p-end) (char= (char pattern p) #\\))
+                (let ((next-p (if (< (1+ p) p-end) (+ p 2) (1+ p)))
+                      (want (if (< (1+ p) p-end) (char pattern (1+ p)) #\\)))
+                  (if (char= want (char text ti))
+                      (setf p next-p ti (1+ ti))
+                      (if (>= star-p 0)
+                          (progn (incf star-t) (setf ti star-t p star-p))
+                          (return-from %glob-match-range-p nil)))))
+               ((and (< p p-end) (char= (char pattern p) #\[))
+                (multiple-value-bind (ok next-p)
+                    (%match-glob-class pattern (1+ p) p-end (char text ti))
+                  (cond
+                    ((and next-p ok)
+                     (setf p next-p ti (1+ ti)))
+                    ((and (null next-p) (char= #\[ (char text ti)))
+                     (incf p)
+                     (incf ti))
+                    ((>= star-p 0)
+                     (incf star-t)
+                     (setf ti star-t p star-p))
+                    (t
+                     (return-from %glob-match-range-p nil)))))
+               ((and (< p p-end) (char= (char pattern p) (char text ti)))
+                (incf p)
+                (incf ti))
+               ((>= star-p 0)
+                (incf star-t)
+                (setf ti star-t p star-p))
+               (t
+                (return-from %glob-match-range-p nil))))
+    ;; Consume trailing '*'
+    (loop while (and (< p p-end) (char= (char pattern p) #\*))
+          do (incf p))
+    (= p p-end)))
+
 (defun glob-match-p (pattern text &optional (p-idx 0) (t-idx 0))
-  "Match shell glob PATTERN (*, ?, [...], \\) against TEXT."
-  (let ((plen (length pattern))
-        (tlen (length text)))
-    (labels ((match-class (pidx ch)
-               ;; pidx points just after '['
-               (let ((neg nil)
-                     (matched nil)
-                     (i pidx))
-                 (when (and (< i plen) (member (char pattern i) '(#\! #\^)))
-                   (setf neg t)
-                   (incf i))
-                 (loop while (< i plen)
-                       do (let ((c (char pattern i)))
-                            (when (and (char= c #\]) (> i (if neg (1+ pidx) pidx)))
-                              (return-from match-class
-                                (values (if neg (not matched) matched) (1+ i))))
-                            (if (and (< (+ i 2) plen)
-                                     (char= (char pattern (1+ i)) #\-)
-                                     (char/= (char pattern (+ i 2)) #\]))
-                                (let ((hi (char pattern (+ i 2))))
-                                  (when (and (char<= c ch) (char<= ch hi))
-                                    (setf matched t))
-                                  (incf i 3))
-                                (progn
-                                  (when (char= c ch)
-                                    (setf matched t))
-                                  (incf i)))))
-                 ;; Unclosed '[' — treat literally
-                 (values nil nil)))
-             (rec (p ti-cur)
-               (cond
-                 ((= p plen) (= ti-cur tlen))
-                 ((char= (char pattern p) #\*)
-                  ;; Collapse consecutive *
-                  (loop while (and (< (1+ p) plen) (char= (char pattern (1+ p)) #\*))
-                        do (incf p))
-                  (if (= (1+ p) plen)
-                      t
-                      (loop for k from ti-cur to tlen
-                            thereis (rec (1+ p) k))))
-                 ((= ti-cur tlen) nil)
-                 ((char= (char pattern p) #\?)
-                  (rec (1+ p) (1+ ti-cur)))
-                 ((char= (char pattern p) #\\)
-                  (if (< (1+ p) plen)
-                      (and (char= (char pattern (1+ p)) (char text ti-cur))
-                           (rec (+ p 2) (1+ ti-cur)))
-                      (and (char= #\\ (char text ti-cur))
-                           (rec (1+ p) (1+ ti-cur)))))
-                 ((char= (char pattern p) #\[)
-                  (multiple-value-bind (ok next-p) (match-class (1+ p) (char text ti-cur))
-                    (if next-p
-                        (and ok (rec next-p (1+ ti-cur)))
-                        (and (char= #\[ (char text ti-cur))
-                             (rec (1+ p) (1+ ti-cur))))))
-                 (t
-                  (and (char= (char pattern p) (char text ti-cur))
-                       (rec (1+ p) (1+ ti-cur)))))))
-      (rec p-idx t-idx))))
+  "Match shell glob PATTERN (*, ?, [...], \\) against TEXT in O(P*T) worst-case time."
+  (%glob-match-range-p pattern p-idx (length pattern) text t-idx (length text)))
 
 (defun has-glob-chars-p (str)
   (loop for c across str
@@ -234,31 +284,33 @@ a readable character stream from an upstream external stage, or NIL.")
       (if abs-p
           (walk "/" "/" segs)
           (walk "" cwd segs)))
-    (sort (delete-duplicates results :test #'string=) #'string<)))
+    (sort (dedup-strings results) #'string<)))
 
 ;;; Parameter expansion helpers
 
 (defun strip-prefix-glob (value pat greedy-p)
-  (let ((len (length value)))
+  (let ((len (length value))
+        (plen (length pat)))
     (if greedy-p
         (loop for i from len downto 0
-              when (glob-match-p pat (subseq value 0 i))
+              when (%glob-match-range-p pat 0 plen value 0 i)
                 return (subseq value i)
               finally (return value))
         (loop for i from 0 to len
-              when (glob-match-p pat (subseq value 0 i))
+              when (%glob-match-range-p pat 0 plen value 0 i)
                 return (subseq value i)
               finally (return value)))))
 
 (defun strip-suffix-glob (value pat greedy-p)
-  (let ((len (length value)))
+  (let ((len (length value))
+        (plen (length pat)))
     (if greedy-p
         (loop for i from 0 to len
-              when (glob-match-p pat (subseq value i))
+              when (%glob-match-range-p pat 0 plen value i len)
                 return (subseq value 0 i)
               finally (return value))
         (loop for i from len downto 0
-              when (glob-match-p pat (subseq value i))
+              when (%glob-match-range-p pat 0 plen value i len)
                 return (subseq value 0 i)
               finally (return value)))))
 
@@ -693,53 +745,47 @@ a readable character stream from an upstream external stage, or NIL.")
 
 (defun expand-double-quoted (parts state)
   "Expand DOUBLE-QUOTED-PART contents. Returns a list of strings (normally 1, or N for \"$@\")."
-  (let ((words (list ""))
+  (let ((finished nil)
+        (cur (make-string-output-stream))
         (saw-at-p nil))
-    (dolist (p parts)
-      (cond
-        ((literal-part-p p)
-         (setf (car (last words)) (concatenate 'string (car (last words)) (part-text p))))
-        ((var-ref-part-p p)
-         (if (and (string= (var-name p) "@") (null (var-op p)))
-             (let ((params (shell-positional-params state)))
-               (setf saw-at-p t)
-               (cond
-                 ((null params) nil)
-                 ((= (length params) 1)
-                  (setf (car (last words))
-                        (concatenate 'string (car (last words)) (first params))))
-                 (t
-                  (setf (car (last words))
-                        (concatenate 'string (car (last words)) (first params)))
-                  (setf words (append words (rest params))))))
-             (setf (car (last words))
-                   (concatenate 'string (car (last words)) (expand-var-ref p state)))))
-        ((cmd-subst-part-p p)
-         (setf (car (last words))
-               (concatenate 'string (car (last words)) (eval-cmd-subst (cmd-subst-ast p) state))))
-        ((arith-part-p p)
-         (setf (car (last words))
-               (concatenate 'string (car (last words))
-                            (princ-to-string (eval-arithmetic (arith-source p) state)))))
-        ((lisp-eval-part-p p)
-         (setf (car (last words))
-               (concatenate 'string (car (last words))
-                            (value->arg-string (eval-lisp-source (lisp-source p))))))
-        ((lisp-splice-part-p p)
-         (let ((val (eval-lisp-source (lisp-source p))))
-           (if (and (typep val 'sequence) (not (stringp val)))
-               (let ((elems (map 'list #'value->arg-string val)))
-                 (when elems
-                   (setf (car (last words))
-                         (concatenate 'string (car (last words)) (first elems)))
-                   (when (rest elems)
-                     (setf words (append words (rest elems))))))
-               (setf (car (last words))
-                     (concatenate 'string (car (last words)) (value->arg-string val))))))))
-    (if (and saw-at-p (null (shell-positional-params state))
-             (= (length words) 1) (string= (first words) ""))
-        nil
-        words)))
+    (flet ((flush-word ()
+             (push (get-output-stream-string cur) finished))
+           (append-sequence (elems)
+             (when elems
+               (write-string (first elems) cur)
+               (when (rest elems)
+                 (flush-word)
+                 (loop for cell on (rest elems)
+                       do (if (cdr cell)
+                              (push (car cell) finished)
+                              (write-string (car cell) cur)))))))
+      (dolist (p parts)
+        (cond
+          ((literal-part-p p)
+           (write-string (part-text p) cur))
+          ((var-ref-part-p p)
+           (if (and (string= (var-name p) "@") (null (var-op p)))
+               (let ((params (shell-positional-params state)))
+                 (setf saw-at-p t)
+                 (append-sequence params))
+               (write-string (expand-var-ref p state) cur)))
+          ((cmd-subst-part-p p)
+           (write-string (eval-cmd-subst (cmd-subst-ast p) state) cur))
+          ((arith-part-p p)
+           (write-string (princ-to-string (eval-arithmetic (arith-source p) state)) cur))
+          ((lisp-eval-part-p p)
+           (write-string (value->arg-string (eval-lisp-source (lisp-source p))) cur))
+          ((lisp-splice-part-p p)
+           (let ((val (eval-lisp-source (lisp-source p))))
+             (if (and (typep val 'sequence) (not (stringp val)))
+                 (append-sequence (map 'list #'value->arg-string val))
+                 (write-string (value->arg-string val) cur))))))
+      (flush-word)
+      (let ((words (nreverse finished)))
+        (if (and saw-at-p (null (shell-positional-params state))
+                 (= (length words) 1) (string= (first words) ""))
+            nil
+            words)))))
 
 (defun expand-word-to-string (word state)
   "Expand WORD-NODE into a single string (no globbing or splitting; used for assignments/redirects)."
@@ -809,12 +855,25 @@ a readable character stream from an upstream external stage, or NIL.")
                             (or (expand-glob tilde-s (shell-cwd state)) (list tilde-s))
                             (list tilde-s)))))))
     ;; General expansion tracking whether unquoted glob characters or quotes appeared
-    (let ((chunks (list (cons "" nil))) ; list of (text . globbable-p)
+    (let ((finished nil) ; reversed list of (text . globbable-p)
+          (cur-stream (make-string-output-stream))
+          (cur-glob-p nil)
           (had-quote-or-literal-p nil))
       (flet ((append-text (str glob-p)
-               (let ((last-cell (car (last chunks))))
-                 (setf (car last-cell) (concatenate 'string (car last-cell) str))
-                 (when glob-p (setf (cdr last-cell) t)))))
+               (write-string str cur-stream)
+               (when glob-p (setf cur-glob-p t)))
+             (flush-chunk ()
+               (push (cons (get-output-stream-string cur-stream) cur-glob-p) finished)
+               (setf cur-glob-p nil))
+             (append-sequence (elems)
+               (when elems
+                 (write-string (first elems) cur-stream)
+                 (when (rest elems)
+                   (flush-chunk)
+                   (loop for cell on (rest elems)
+                         do (if (cdr cell)
+                                (push (cons (car cell) nil) finished)
+                                (write-string (car cell) cur-stream)))))))
         (loop for p in parts
               for idx from 0
               do (cond
@@ -832,11 +891,7 @@ a readable character stream from an upstream external stage, or NIL.")
                     (append-text (part-text p) nil))
                    ((double-quoted-part-p p)
                     (setf had-quote-or-literal-p t)
-                    (let ((ws (expand-double-quoted (part-parts p) state)))
-                      (when ws
-                        (append-text (first ws) nil)
-                        (dolist (extra (rest ws))
-                          (setf chunks (append chunks (list (cons extra nil))))))))
+                    (append-sequence (expand-double-quoted (part-parts p) state)))
                    ((var-ref-part-p p)
                     (let ((val (expand-var-ref p state)))
                       (append-text val (has-glob-chars-p val))))
@@ -856,13 +911,11 @@ a readable character stream from an upstream external stage, or NIL.")
                       (cond
                         ((null val) nil)
                         ((and (typep val 'sequence) (not (stringp val)))
-                         (let ((elems (map 'list #'value->arg-string val)))
-                           (when elems
-                             (append-text (first elems) nil)
-                             (dolist (extra (rest elems))
-                               (setf chunks (append chunks (list (cons extra nil))))))))
-                        (t (append-text (value->arg-string val) nil))))))))
-      (let ((out nil))
+                         (append-sequence (map 'list #'value->arg-string val)))
+                        (t (append-text (value->arg-string val) nil)))))))
+        (flush-chunk))
+      (let ((chunks (nreverse finished))
+            (out nil))
         (dolist (cell chunks)
           (destructuring-bind (str . glob-p) cell
             (cond
@@ -1031,6 +1084,79 @@ a readable character stream from an upstream external stage, or NIL.")
          (dolist (s ,opened-sym)
            (ignore-errors (close s)))))))
 
+;;; Streaming OS pipe FD stream helpers
+
+(defun make-pipe-input-stream (fd)
+  "Wrap OS read FD in an SBCL UTF-8 character input stream that owns FD."
+  (sb-sys:make-fd-stream fd
+                         :input t
+                         :element-type 'character
+                         :external-format '(:utf-8 :replacement #\Replacement_Character)
+                         :buffering :full
+                         :auto-close t
+                         :name "glish-pipe-in"))
+
+(defun make-pipe-output-stream (fd)
+  "Wrap OS write FD in an SBCL UTF-8 character output stream that owns FD."
+  (sb-sys:make-fd-stream fd
+                         :output t
+                         :element-type 'character
+                         :external-format :utf-8
+                         :buffering :full
+                         :auto-close t
+                         :name "glish-pipe-out"))
+
+(defun close-pipe-output-stream (stream)
+  "Flush and close a pipe output stream, tolerating EPIPE/broken-pipe cleanly."
+  (when stream
+    (let ((ok (ignore-errors
+                (finish-output stream)
+                (close stream)
+                t)))
+      (unless ok
+        (ignore-errors (close stream :abort t))))))
+
+(defun stream-fd-to-character-stream (fd target-stream)
+  "Copy UTF-8 characters from OS FD to TARGET-STREAM in 4 KiB chunks.
+Takes ownership of FD and closes it on EOF or broken pipe."
+  (let ((in-stream nil)
+        (raw-fd fd))
+    (unwind-protect
+         (progn
+           (setf in-stream (make-pipe-input-stream raw-fd)
+                 raw-fd nil)
+           (let ((buf (make-string 4096)))
+             (handler-case
+                 (loop for n = (read-sequence buf in-stream)
+                       while (> n 0)
+                       do (write-string buf target-stream :end n))
+               (stream-error (e)
+                 (if (eq (stream-error-stream e) target-stream)
+                     (return-from stream-fd-to-character-stream nil)
+                     (error e)))))
+           t)
+      (when in-stream (ignore-errors (close in-stream)))
+      (when raw-fd (ignore-errors (glish.posix:fd-close raw-fd))))))
+
+(defun pump-input-to-fd (input-val wfd)
+  "Stream INPUT-VAL (stream or Lisp object) to OS pipe WFD, closing WFD on completion or EPIPE."
+  (let ((out-stream nil)
+        (raw-fd wfd))
+    (unwind-protect
+         (progn
+           (setf out-stream (make-pipe-output-stream raw-fd)
+                 raw-fd nil)
+           (handler-case
+               (if (streamp input-val)
+                   (let ((buf (make-string 4096)))
+                     (loop for n = (read-sequence buf input-val)
+                           while (> n 0)
+                           do (write-string buf out-stream :end n)))
+                   (write-for-pipe input-val out-stream))
+             (stream-error () nil)))
+      (when out-stream (close-pipe-output-stream out-stream))
+      (when raw-fd (ignore-errors (glish.posix:fd-close raw-fd))))))
+
 ;;; Executing a single external command
 
 (defun run-external-command (argv env-overrides redirects state &key stdin-string capture-stdout-p background-p)
@@ -1052,12 +1178,15 @@ Returns (values exit-code captured-stdout-or-nil)."
                           (and glish.jobs:*interactive-p*
                                (not capture-stdout-p)
                                (null *pipe-output-stream*)))))
-      ;; Feed stdin-string if provided (and no explicit stdin redirection overrides fd 0)
-      (when stdin-string
-        (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
-          (push rfd cleanup-fds)
-          (push (list :dup2 rfd 0) fd-actions)
-          (push (cons wfd stdin-string) writers)))
+      ;; Feed stdin-string or inherited pipeline read FD (explicit stdin redirections applied later win)
+      (cond
+        (stdin-string
+         (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
+           (push rfd cleanup-fds)
+           (push (list :dup2 rfd 0) fd-actions)
+           (push (cons wfd stdin-string) writers)))
+        ((and *pipe-input-fd* (not background-p))
+         (push (list :dup2 *pipe-input-fd* 0) fd-actions)))
       ;; Capture stdout into *pipe-output-stream* or return string when requested
       (when need-stdout-capture
         (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
@@ -1107,19 +1236,16 @@ Returns (values exit-code captured-stdout-or-nil)."
                        (setf err-thread
                              (sb-thread:make-thread
                               (lambda ()
-                                (unwind-protect
-                                     (let ((s (glish.posix:fd-read-all-string efd)))
-                                       (when (> (length s) 0)
-                                         (write-string s estream)))
-                                  (ignore-errors (glish.posix:fd-close efd))))
+                                (stream-fd-to-character-stream efd estream))
                               :name "glish-err-reader"))))
                    (when cap-rfd
-                     (unwind-protect
-                          (setf captured (glish.posix:fd-read-all-string cap-rfd))
-                       (ignore-errors (glish.posix:fd-close cap-rfd))
-                       (setf cap-rfd nil))
-                     (when (and *pipe-output-stream* (not capture-stdout-p) (> (length captured) 0))
-                       (write-string captured *pipe-output-stream*)))
+                     (let ((rfd cap-rfd))
+                       (setf cap-rfd nil)
+                       (if capture-stdout-p
+                           (unwind-protect
+                                (setf captured (glish.posix:fd-read-all-string rfd))
+                             (ignore-errors (glish.posix:fd-close rfd)))
+                           (stream-fd-to-character-stream rfd *pipe-output-stream*))))
                    (when err-thread (sb-thread:join-thread err-thread)))
                  (dolist (th threads) (sb-thread:join-thread th))
                  (let ((code (if job-ctrl-p
@@ -1351,12 +1477,9 @@ Returns (values exit-code captured-stdout-or-nil)."
                      (finish-output (current-error-stream)))
                    (return-from eval-external-pipeline 0)))
                (when cap-rfd
-                 (unwind-protect
-                      (let ((s (glish.posix:fd-read-all-string cap-rfd)))
-                        (when (> (length s) 0)
-                          (write-string s *pipe-output-stream*)))
-                   (ignore-errors (glish.posix:fd-close cap-rfd))
-                   (setf cap-rfd nil)))
+                 (let ((rfd cap-rfd))
+                   (setf cap-rfd nil)
+                   (stream-fd-to-character-stream rfd *pipe-output-stream*)))
                (dolist (th threads) (sb-thread:join-thread th))
                (if (and job-ctrl-p (> pgid 0) (every #'plusp ordered-pids))
                    (glish.jobs:wait-for-foreground-job
@@ -1386,92 +1509,389 @@ Returns (values exit-code captured-stdout-or-nil)."
        (write-for-pipe payload s)))
     (otherwise nil)))
 
-(defun eval-hybrid-pipeline (stages state)
-  "Run a pipeline containing Lisp stages, builtins, functions, or compound commands.
-Lisp -> Lisp stages pass live CLOS/CL objects in *PIPE-INPUT* with zero text serialization."
-  (let ((n (length stages))
-        (cur-kind :none)
-        (cur-payload nil)
+(defun defcmd-stage-p (node)
+  "Return T when NODE is a simple command whose literal name matches a registered DEFCMD."
+  (when (simple-command-node-p node)
+    (let* ((ws (cmd-words node))
+           (parts (and ws (word-parts (first ws)))))
+      (and (= (length parts) 1)
+           (literal-part-p (first parts))
+           (not (null (glish.defcmd:find-defcmd (part-text (first parts)))))))))
+
+(defun stage-supports-lisp-object-p (node)
+  (or (lisp-statement-node-p node)
+      (defcmd-stage-p node)))
+
+(defun partition-pipeline-units (stages state)
+  "Partition STAGES into concurrent execution units separated by OS pipe(2) channels.
+Adjacent Lisp/defcmd stages are grouped into one :IN-PROCESS unit so live CL objects
+flow between them with zero text serialization."
+  (let ((units nil)
+        (rest stages))
+    (loop while rest
+          do (let ((st (first rest)))
+               (cond
+                 ((pure-external-stage-p st state)
+                  (push (cons :external (list st)) units)
+                  (setf rest (rest rest)))
+                 ((stage-supports-lisp-object-p st)
+                  (let ((grp (list st)))
+                    (setf rest (rest rest))
+                    (loop while (and rest (stage-supports-lisp-object-p (first rest)))
+                          do (push (first rest) grp)
+                             (setf rest (rest rest)))
+                    (push (cons :in-process (nreverse grp)) units)))
+                 (t
+                  (push (cons :in-process (list st)) units)
+                  (setf rest (rest rest))))))
+    (nreverse units)))
+
+(defun run-in-process-unit (unit-stages state &key in-rfd out-wfd last-unit-p outer-in outer-out outer-err)
+  "Execute one :IN-PROCESS unit (1+ Lisp/defcmd/builtin/function/compound stages).
+Takes ownership of IN-RFD and OUT-WFD (if non-NIL) and closes them on return so upstream
+receives SIGPIPE and downstream receives EOF promptly. Returns list of per-stage exit codes."
+  (let ((in-stream nil)
+        (out-stream nil)
+        (raw-in-fd in-rfd)
+        (raw-out-fd out-wfd)
+        (ulen (length unit-stages))
         (statuses nil))
-    (loop for stage in stages
-          for i from 0
-          for last-p = (= i (1- n))
-          for next-stage = (unless last-p (nth (1+ i) stages))
-          for next-is-lisp-p = (and next-stage (lisp-statement-node-p next-stage))
-          do (cond
-               ((lisp-statement-node-p stage)
-                (let* ((in-val (case cur-kind
-                                 (:lisp-value cur-payload)
-                                 (:text (make-string-input-stream cur-payload))
-                                 (otherwise nil)))
-                       (cap-stream (unless (and last-p (not next-is-lisp-p))
-                                     (make-string-output-stream)))
-                       (status 0)
-                       (result nil))
-                  (let ((*pipe-input* in-val)
-                        (*pipe-output-stream* (or cap-stream *pipe-output-stream*)))
-                    (with-lisp-redirections ((lisp-redirects stage) state)
-                      (handler-case
-                          (setf result (eval-lisp-source (lisp-source stage)))
-                        (error (e)
-                          (format (current-error-stream) "glish: lisp error: ~A~%" e)
-                          (setf status 1 result nil)))))
-                  (push status statuses)
-                  (cond
-                    (next-is-lisp-p
-                     ;; Pass live Lisp object directly to downstream Lisp stage!
-                     (let ((printed (if cap-stream (get-output-stream-string cap-stream) "")))
-                       (if (and (null result) (> (length printed) 0))
-                           (setf cur-kind :text cur-payload printed)
-                           (setf cur-kind :lisp-value cur-payload result))))
-                    (last-p
-                     (when (zerop status)
-                       (with-lisp-redirections ((lisp-redirects stage) state)
-                         (write-for-pipe result (current-output-stream)))))
-                    (t
-                     ;; Downstream is external/builtin: serialize to text
-                     (let ((out-str (with-output-to-string (s)
-                                      (when cap-stream
-                                        (write-string (get-output-stream-string cap-stream) s))
-                                      (when (zerop status)
-                                        (write-for-pipe result s)))))
-                       (setf cur-kind :text cur-payload out-str))))))
-               ((simple-command-node-p stage)
-                (let ((in-str (unless (eq cur-kind :lisp-value)
-                                (stage-value->string cur-kind cur-payload)))
-                      (*pipe-input* (if (eq cur-kind :lisp-value)
-                                        cur-payload
-                                        *pipe-input*)))
-                  (multiple-value-bind (code out lisp-val)
-                      (eval-simple-command stage state
-                                           :stdin-string (if (and (eq cur-kind :lisp-value)
-                                                                  (not (let* ((ws (cmd-words stage))
-                                                                              (p0 (and ws (first (word-parts (first ws))))))
-                                                                         (and p0 (literal-part-p p0)
-                                                                              (glish.defcmd:find-defcmd (part-text p0))))))
-                                                             (stage-value->string cur-kind cur-payload)
-                                                             in-str)
-                                           :capture-stdout-p (not last-p)
-                                           :return-lisp-value-p next-is-lisp-p)
-                    (push code statuses)
-                    (unless last-p
-                      (if (and next-is-lisp-p lisp-val)
-                          (setf cur-kind :lisp-value cur-payload lisp-val)
-                          (setf cur-kind :text cur-payload (or out "")))))))
-               (t
-                ;; Compound command as pipeline stage
-                (let* ((in-str (stage-value->string cur-kind cur-payload))
-                       (cap (unless last-p (make-string-output-stream)))
-                       (*pipe-input* (if in-str (make-string-input-stream in-str) *pipe-input*))
-                       (*pipe-output-stream* (or cap *pipe-output-stream*))
-                       (code (eval-ast stage)))
-                  (push code statuses)
-                  (unless last-p
-                    (setf cur-kind :text cur-payload (get-output-stream-string cap)))))))
-    (let ((ordered (nreverse statuses)))
-      (if (getf (shell-options state) :pipefail)
-          (or (find-if-not #'zerop ordered :from-end t) 0)
-          (car (last ordered))))))
+    (unwind-protect
+         (progn
+           (when raw-in-fd
+             (setf in-stream (make-pipe-input-stream raw-in-fd)
+                   raw-in-fd nil))
+           (when raw-out-fd
+             (setf out-stream (make-pipe-output-stream raw-out-fd)
+                   raw-out-fd nil))
+           (let ((*shell* state)
+                 (*pipe-error-stream* outer-err)
+                 (cur-kind (cond (in-stream :stream)
+                                 (outer-in  :outer)
+                                 (t         :none)))
+                 (cur-payload (or in-stream outer-in)))
+             (loop for stage in unit-stages
+                   for j from 0
+                   for last-in-unit-p = (= j (1- ulen))
+                   for next-stage = (unless last-in-unit-p (nth (1+ j) unit-stages))
+                   for next-is-lisp-p = (and next-stage (lisp-statement-node-p next-stage))
+                   for stage-out = (when last-in-unit-p
+                                     (if last-unit-p outer-out out-stream))
+                   for stage-in-fd = (when (and (zerop j) in-stream (not (lisp-statement-node-p stage)))
+                                       in-rfd)
+                   do (unwind-protect
+                           (cond
+                             ((lisp-statement-node-p stage)
+                              (let* ((in-val (case cur-kind
+                                               (:stream cur-payload)
+                                               (:outer cur-payload)
+                                               (:lisp-value cur-payload)
+                                               (:text (make-string-input-stream cur-payload))
+                                               (otherwise nil)))
+                                     (cap-stream (unless last-in-unit-p
+                                                   (make-string-output-stream)))
+                                     (status 0)
+                                     (result nil))
+                                (let ((*pipe-input* in-val)
+                                      (*pipe-input-fd* nil)
+                                      (*pipe-output-stream* (or cap-stream stage-out)))
+                                  (with-lisp-redirections ((lisp-redirects stage) state)
+                                    (handler-case
+                                        (progn
+                                          (setf result (eval-lisp-source (lisp-source stage)))
+                                          (when last-in-unit-p
+                                            (write-for-pipe result (current-output-stream))))
+                                      (stream-error (e)
+                                        (if (and out-stream (eq (stream-error-stream e) out-stream))
+                                            (setf status (+ 128 glish.posix:+sigpipe+) result nil)
+                                            (progn
+                                              (format (current-error-stream) "glish: lisp error: ~A~%" e)
+                                              (setf status 1 result nil))))
+                                      (error (e)
+                                        (format (current-error-stream) "glish: lisp error: ~A~%" e)
+                                        (setf status 1 result nil)))))
+                                (push status statuses)
+                                (unless last-in-unit-p
+                                  (let ((printed (if cap-stream (get-output-stream-string cap-stream) "")))
+                                    (if (and (null result) (> (length printed) 0))
+                                        (setf cur-kind :text cur-payload printed)
+                                        (setf cur-kind :lisp-value cur-payload result))))))
+                             ((simple-command-node-p stage)
+                              (let* ((is-defcmd (defcmd-stage-p stage))
+                                     (in-val (case cur-kind
+                                               (:stream cur-payload)
+                                               (:outer cur-payload)
+                                               (:lisp-value cur-payload)
+                                               (:text (make-string-input-stream cur-payload))
+                                               (otherwise nil)))
+                                     (in-str (when (and (eq cur-kind :lisp-value) (not is-defcmd))
+                                               (stage-value->string cur-kind cur-payload)))
+                                     (*pipe-input* (if in-str *pipe-input* in-val))
+                                     (*pipe-input-fd* (if in-str nil stage-in-fd))
+                                     (*pipe-output-stream* (if last-in-unit-p stage-out *pipe-output-stream*)))
+                                (handler-case
+                                    (multiple-value-bind (code out lisp-val)
+                                        (eval-simple-command stage state
+                                                             :stdin-string in-str
+                                                             :capture-stdout-p (not last-in-unit-p)
+                                                             :return-lisp-value-p (and (not last-in-unit-p)
+                                                                                       (or next-is-lisp-p
+                                                                                           (defcmd-stage-p next-stage))))
+                                      (push code statuses)
+                                      (unless last-in-unit-p
+                                        (if lisp-val
+                                            (setf cur-kind :lisp-value cur-payload lisp-val)
+                                            (setf cur-kind :text cur-payload (or out "")))))
+                                  (stream-error (e)
+                                    (if (and out-stream (eq (stream-error-stream e) out-stream))
+                                        (push (+ 128 glish.posix:+sigpipe+) statuses)
+                                        (progn
+                                          (format (current-error-stream) "glish: error: ~A~%" e)
+                                          (push 1 statuses)))))))
+                             (t
+                              ;; Compound command as pipeline stage
+                              (let* ((in-val (case cur-kind
+                                               (:stream cur-payload)
+                                               (:outer cur-payload)
+                                               (:lisp-value (make-string-input-stream
+                                                             (stage-value->string cur-kind cur-payload)))
+                                               (:text (make-string-input-stream cur-payload))
+                                               (otherwise nil)))
+                                     (*pipe-input* in-val)
+                                     (*pipe-input-fd* stage-in-fd)
+                                     (*pipe-output-stream* stage-out))
+                                (handler-case
+                                    (push (eval-ast stage state) statuses)
+                                  (stream-error (e)
+                                    (if (and out-stream (eq (stream-error-stream e) out-stream))
+                                        (push (+ 128 glish.posix:+sigpipe+) statuses)
+                                        (progn
+                                          (format (current-error-stream) "glish: error: ~A~%" e)
+                                          (push 1 statuses))))))))
+                        ;; Close incoming pipe immediately after stage 0 so upstream gets SIGPIPE at once
+                        (when (and (zerop j) in-stream)
+                          (ignore-errors (close in-stream))
+                          (setf in-stream nil))))
+             (nreverse statuses)))
+      (when in-stream (ignore-errors (close in-stream)))
+      (when raw-in-fd (ignore-errors (glish.posix:fd-close raw-in-fd)))
+      (when out-stream (close-pipe-output-stream out-stream))
+      (when raw-out-fd (ignore-errors (glish.posix:fd-close raw-out-fd))))))
+
+(defun eval-hybrid-pipeline (stages state)
+  "Run a pipeline containing external binaries, Lisp stages, builtins, functions, or compound commands.
+Adjacent Lisp/defcmd stages pass live CLOS/CL objects with zero text serialization; all byte
+boundaries run concurrently over real OS pipe(2) FDs so early-closing consumers trigger SIGPIPE
+without unbounded buffering or deadlocks."
+  (let* ((units (coerce (partition-pipeline-units stages state) 'simple-vector))
+         (m (length units)))
+    ;; Fast path: single :IN-PROCESS unit (pure Lisp/defcmd object pipeline — zero pipes/threads)
+    (when (= m 1)
+      (let ((ordered (run-in-process-unit (cdr (aref units 0)) state
+                                          :last-unit-p t
+                                          :outer-in *pipe-input*
+                                          :outer-out *pipe-output-stream*
+                                          :outer-err *pipe-error-stream*)))
+        (return-from eval-hybrid-pipeline
+          (if (getf (shell-options state) :pipefail)
+              (or (find-if-not #'zerop ordered :from-end t) 0)
+              (car (last ordered))))))
+    ;; Multi-unit streaming pipeline connected by OS pipe(2) channels
+    (let* ((pipes (make-array (1- m) :initial-element nil))
+           (unit-pids (make-array m :initial-element nil))
+           (unit-statuses (make-array m :initial-element nil))
+           (last-unit (aref units (1- m)))
+           (first-unit (aref units 0))
+           (any-external-p (loop for u across units thereis (eq (car u) :external)))
+           (cap-pipe nil)
+           (err-pipe nil)
+           (feed-pipe nil)
+           (all-writers nil)
+           (worker-threads nil)
+           (writer-threads nil)
+           (err-thread nil)
+           (feed-thread nil))
+      (unwind-protect
+           (progn
+             ;; Allocate OS pipes between adjacent units
+             (loop for k from 0 below (1- m)
+                   do (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
+                        (setf (aref pipes k) (cons rfd wfd))))
+             ;; Capture pipe when last unit is external and caller captures *pipe-output-stream*
+             (when (and (eq (car last-unit) :external) (not (null *pipe-output-stream*)))
+               (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
+                 (setf cap-pipe (cons rfd wfd))))
+             ;; Shared stderr pipe when any unit is external and caller captures *pipe-error-stream*
+             (when (and any-external-p (not (null *pipe-error-stream*)))
+               (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
+                 (setf err-pipe (cons rfd wfd))))
+             ;; Feeder pipe when first unit is external and enclosing *pipe-input* is bound
+             (when (and (eq (car first-unit) :external) (not (null *pipe-input*)))
+               (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
+                 (setf feed-pipe (cons rfd wfd))))
+             ;; 1. Spawn all :EXTERNAL units first so OS pipes have live consumers/producers
+             (loop for k from 0 below m
+                   for unit = (aref units k)
+                   when (eq (car unit) :external)
+                     do (let* ((stage (first (cdr unit)))
+                               (assignments (loop for a in (cmd-assignments stage)
+                                                  collect (cons (assignment-name a)
+                                                                (expand-word-to-string (assignment-value a) state))))
+                               (argv (expand-words (cmd-words stage) state)))
+                          (multiple-value-bind (redir-actions cleanup-fds writers)
+                              (build-external-redirections (cmd-redirects stage) state)
+                            (let ((fd-actions nil))
+                              (cond
+                                ((> k 0)
+                                 (push (list :dup2 (car (aref pipes (1- k))) 0) fd-actions))
+                                (feed-pipe
+                                 (push (list :dup2 (car feed-pipe) 0) fd-actions)))
+                              (cond
+                                ((< k (1- m))
+                                 (push (list :dup2 (cdr (aref pipes k)) 1) fd-actions))
+                                (cap-pipe
+                                 (push (list :dup2 (cdr cap-pipe) 1) fd-actions)))
+                              (when err-pipe
+                                (push (list :dup2 (cdr err-pipe) 2) fd-actions))
+                              (setf fd-actions (append (nreverse fd-actions) redir-actions))
+                              (handler-case
+                                  (let ((pid (glish.posix:spawn-process
+                                              argv
+                                              :env (exported-env-list state assignments)
+                                              :cwd (shell-cwd state)
+                                              :pgid 0
+                                              :set-pgid-p nil
+                                              :fd-actions fd-actions
+                                              :search-path-p t
+                                              :reset-signals-p t)))
+                                    (setf (aref unit-pids k) pid))
+                                (glish.posix:posix-error (e)
+                                  (format (current-error-stream) "glish: ~A: ~A~%"
+                                          (first argv) (glish.posix:posix-error-message e))
+                                  (setf (aref unit-statuses k)
+                                        (list (if (= (glish.posix:posix-error-errno e) 2) 127 126)))))
+                              (dolist (fd cleanup-fds) (ignore-errors (glish.posix:fd-close fd)))
+                              (setf all-writers (nconc all-writers writers))))))
+             ;; 2. Close parent copies of all FDs bound to external children
+             (loop for k from 0 below m
+                   when (eq (car (aref units k)) :external)
+                     do (when (> k 0)
+                          (let ((p (aref pipes (1- k))))
+                            (when (car p)
+                              (ignore-errors (glish.posix:fd-close (car p)))
+                              (setf (car p) nil))))
+                        (when (< k (1- m))
+                          (let ((p (aref pipes k)))
+                            (when (cdr p)
+                              (ignore-errors (glish.posix:fd-close (cdr p)))
+                              (setf (cdr p) nil)))))
+             (when (and cap-pipe (cdr cap-pipe))
+               (ignore-errors (glish.posix:fd-close (cdr cap-pipe)))
+               (setf (cdr cap-pipe) nil))
+             (when (and err-pipe (cdr err-pipe))
+               (ignore-errors (glish.posix:fd-close (cdr err-pipe)))
+               (setf (cdr err-pipe) nil))
+             (when (and feed-pipe (car feed-pipe))
+               (ignore-errors (glish.posix:fd-close (car feed-pipe)))
+               (setf (car feed-pipe) nil))
+             ;; 3. Start auxiliary writer/stderr/feeder threads
+             (setf writer-threads (start-pipe-writers all-writers)
+                   all-writers nil)
+             (when (and err-pipe (car err-pipe))
+               (let ((efd (car err-pipe))
+                     (estream *pipe-error-stream*))
+                 (setf (car err-pipe) nil)
+                 (setf err-thread
+                       (sb-thread:make-thread
+                        (lambda () (stream-fd-to-character-stream efd estream))
+                        :name "glish-hybrid-err"))))
+             (when (and feed-pipe (cdr feed-pipe))
+               (let ((wfd (cdr feed-pipe))
+                     (in-val *pipe-input*))
+                 (setf (cdr feed-pipe) nil)
+                 (setf feed-thread
+                       (sb-thread:make-thread
+                        (lambda () (pump-input-to-fd in-val wfd))
+                        :name "glish-hybrid-feed"))))
+             ;; 4. Launch intermediate :IN-PROCESS units (k < m-1) concurrently in threads
+             (loop for k from 0 below (1- m)
+                   for unit = (aref units k)
+                   when (eq (car unit) :in-process)
+                     do (let ((idx k)
+                              (ustages (cdr unit))
+                              (ustate (clone-shell-state state))
+                              (in-fd (when (> k 0)
+                                       (let ((p (aref pipes (1- k))))
+                                         (prog1 (car p) (setf (car p) nil)))))
+                              (out-fd (let ((p (aref pipes k)))
+                                        (prog1 (cdr p) (setf (cdr p) nil))))
+                              (o-in (when (zerop k) *pipe-input*))
+                              (o-err *pipe-error-stream*))
+                          (push (sb-thread:make-thread
+                                 (lambda ()
+                                   (handler-case
+                                       (setf (aref unit-statuses idx)
+                                             (run-in-process-unit ustages ustate
+                                                                  :in-rfd in-fd
+                                                                  :out-wfd out-fd
+                                                                  :last-unit-p nil
+                                                                  :outer-in o-in
+                                                                  :outer-out nil
+                                                                  :outer-err o-err))
+                                     (error (e)
+                                       (ignore-errors
+                                         (format (or o-err *error-output*) "glish: error: ~A~%" e))
+                                       (setf (aref unit-statuses idx) (list 1)))))
+                                 :name "glish-hybrid-stage")
+                                worker-threads)))
+             ;; 5. Run the final unit (or drain captured stdout from final external unit) on main thread
+             (cond
+               ((eq (car last-unit) :in-process)
+                (let* ((p (aref pipes (- m 2)))
+                       (in-fd (prog1 (car p) (setf (car p) nil))))
+                  (setf (aref unit-statuses (1- m))
+                        (run-in-process-unit (cdr last-unit) state
+                                             :in-rfd in-fd
+                                             :out-wfd nil
+                                             :last-unit-p t
+                                             :outer-in nil
+                                             :outer-out *pipe-output-stream*
+                                             :outer-err *pipe-error-stream*))))
+               ((and cap-pipe (car cap-pipe))
+                (let ((rfd (car cap-pipe)))
+                  (setf (car cap-pipe) nil)
+                  (stream-fd-to-character-stream rfd *pipe-output-stream*))))
+             ;; 6. Join all worker/auxiliary threads and reap all external child PIDs
+             (dolist (th worker-threads) (sb-thread:join-thread th))
+             (dolist (th writer-threads) (sb-thread:join-thread th))
+             (when feed-thread (sb-thread:join-thread feed-thread))
+             (when err-thread (sb-thread:join-thread err-thread))
+             (loop for k from 0 below m
+                   for pid = (aref unit-pids k)
+                   when pid
+                     do (setf (aref unit-statuses k)
+                              (list (wait-status-to-exit-code (glish.posix:wait-pid pid)))))
+             ;; 7. Combine statuses according to pipefail option
+             (let ((ordered (loop for k from 0 below m
+                                  append (aref unit-statuses k))))
+               (if (getf (shell-options state) :pipefail)
+                   (or (find-if-not #'zerop ordered :from-end t) 0)
+                   (or (car (last ordered)) 0))))
+        ;; Cleanup any FDs not yet closed/transferred (e.g. if an error occurred mid-setup)
+        (loop for p across pipes
+              when p
+                do (when (car p) (ignore-errors (glish.posix:fd-close (car p))))
+                   (when (cdr p) (ignore-errors (glish.posix:fd-close (cdr p)))))
+        (when cap-pipe
+          (when (car cap-pipe) (ignore-errors (glish.posix:fd-close (car cap-pipe))))
+          (when (cdr cap-pipe) (ignore-errors (glish.posix:fd-close (cdr cap-pipe)))))
+        (when err-pipe
+          (when (car err-pipe) (ignore-errors (glish.posix:fd-close (car err-pipe))))
+          (when (cdr err-pipe) (ignore-errors (glish.posix:fd-close (cdr err-pipe)))))
+        (when feed-pipe
+          (when (car feed-pipe) (ignore-errors (glish.posix:fd-close (car feed-pipe))))
+          (when (cdr feed-pipe) (ignore-errors (glish.posix:fd-close (cdr feed-pipe)))))
+        (dolist (w all-writers) (ignore-errors (glish.posix:fd-close (car w))))))))
 
 (defun eval-pipeline (node state)
   (let* ((stages (pipeline-commands node))

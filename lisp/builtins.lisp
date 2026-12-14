@@ -419,26 +419,177 @@
     (return-from nil 2))
   (if (eval-test-expr (butlast args) state) 0 1))
 
-;;; Introspection & dynamic evaluation
+;;; $PATH command cache & introspection
+
+(defvar *path-cache* nil
+  "Cached PATH executable table (PATH-CACHE struct) shared by find-in-path, syntax highlighting, and completion.")
+
+(defvar *path-cache-ttl-seconds* 5
+  "Seconds before re-checking PATH directory mtimes on cache hit.")
+
+(defvar *path-cache-rebuilds* 0
+  "Monotonic count of PATH cache rebuilds (useful for diagnostics and tests).")
+
+(defstruct path-cache
+  (path-str       ""  :type string)
+  (cwd            ""  :type string)
+  (has-relative-p nil)
+  (dir-mtimes     nil :type list)
+  (built-at       0   :type integer)
+  (commands       (make-hash-table :test #'equal))
+  (sorted-names   nil :type list)
+  (sorted-ready-p nil))
+
+(defun invalidate-path-cache ()
+  "Clear the cached $PATH executable table so the next lookup rescans $PATH."
+  (setf *path-cache* nil)
+  t)
+
+(defun executable-regular-file-p (path)
+  (handler-case
+      (let ((st (sb-posix:stat path)))
+        (and (sb-posix:s-isreg (sb-posix:stat-mode st))
+             (not (zerop (logand (sb-posix:stat-mode st) #o111)))))
+    (error () nil)))
+
+(defun dir-mtime-safe (dir)
+  (handler-case
+      (let ((st (sb-posix:stat dir)))
+        (when (sb-posix:s-isdir (sb-posix:stat-mode st))
+          (sb-posix:stat-mtime st)))
+    (error () nil)))
+
+(defun effective-path-string (state)
+  (or (and state (shell-var state "PATH"))
+      (glish.posix:shell-getenv "PATH")
+      "/usr/local/bin:/usr/bin:/bin"))
+
+(defun split-path-dirs (path-str)
+  (let ((dirs nil)
+        (start 0)
+        (len (length path-str)))
+    (loop while (<= start len)
+          do (let* ((colon (position #\: path-str :start start))
+                    (raw (subseq path-str start (or colon len))))
+               (push (if (zerop (length raw)) "." raw) dirs)
+               (if colon (setf start (1+ colon)) (return))))
+    (nreverse dirs)))
+
+(defun resolve-path-dir (dir cwd)
+  (if (and (> (length dir) 0) (char= (char dir 0) #\/))
+      dir
+      (glish.eval::join-path cwd dir)))
+
+(defun build-path-cache (path-str cwd)
+  (let* ((dirs (split-path-dirs path-str))
+         (has-rel nil)
+         (mtimes nil)
+         (cmds (make-hash-table :test #'equal :size 512)))
+    (dolist (dir dirs)
+      (let* ((rel-p (not (and (> (length dir) 0) (char= (char dir 0) #\/))))
+             (fs-dir (resolve-path-dir dir cwd))
+             (mt (dir-mtime-safe fs-dir)))
+        (when rel-p (setf has-rel t))
+        (push (cons fs-dir mt) mtimes)
+        (when mt
+          (let ((dp nil))
+            (handler-case
+                (unwind-protect
+                     (progn
+                       (setf dp (sb-posix:opendir fs-dir))
+                       (loop for dirent = (sb-posix:readdir dp)
+                             until (sb-alien:null-alien dirent)
+                             do (let ((name (sb-posix:dirent-name dirent)))
+                                  (unless (or (string= name ".")
+                                              (string= name "..")
+                                              (gethash name cmds))
+                                    (let ((fs-cand (glish.eval::join-path fs-dir name)))
+                                      (when (executable-regular-file-p fs-cand)
+                                        (setf (gethash name cmds)
+                                              (glish.eval::join-path dir name))))))))
+                  (when dp (sb-posix:closedir dp)))
+              (error () nil))))))
+    (incf *path-cache-rebuilds*)
+    (make-path-cache :path-str path-str
+                     :cwd (if has-rel cwd "")
+                     :has-relative-p has-rel
+                     :dir-mtimes (nreverse mtimes)
+                     :built-at (get-internal-real-time)
+                     :commands cmds)))
+
+(defun path-cache-mtimes-valid-p (cache)
+  (loop for (fs-dir . old-mt) in (path-cache-dir-mtimes cache)
+        always (eql old-mt (dir-mtime-safe fs-dir))))
+
+(defun ensure-path-cache (state &key check-mtimes-p)
+  (let* ((path-str (effective-path-string state))
+         (cwd (if state (shell-cwd state) (glish.posix:shell-getcwd)))
+         (cache *path-cache*)
+         (now (get-internal-real-time))
+         (ttl-units (* *path-cache-ttl-seconds* internal-time-units-per-second)))
+    (when (and cache
+               (string= path-str (path-cache-path-str cache))
+               (or (not (path-cache-has-relative-p cache))
+                   (string= cwd (path-cache-cwd cache))))
+      (when (and (not check-mtimes-p)
+                 (< (- now (path-cache-built-at cache)) ttl-units))
+        (return-from ensure-path-cache cache))
+      (when (path-cache-mtimes-valid-p cache)
+        (setf (path-cache-built-at cache) now)
+        (return-from ensure-path-cache cache)))
+    (setf *path-cache* (build-path-cache path-str cwd))))
+
+(defun command-in-path-p (name state)
+  "Fast O(1) cached predicate checking whether NAME is an executable in $PATH (zero syscalls within TTL)."
+  (if (find #\/ name)
+      (let ((st (if state
+                    (path-stat-safe name state)
+                    (handler-case (sb-posix:stat name) (error () nil)))))
+        (and st (sb-posix:s-isreg (sb-posix:stat-mode st))
+             (not (zerop (logand (sb-posix:stat-mode st) #o111)))))
+      (let ((cache (ensure-path-cache state)))
+        (not (null (gethash name (path-cache-commands cache)))))))
+
+(defun path-command-names (state)
+  "Return a cached sorted list of executable command names discovered in $PATH."
+  (let ((cache (ensure-path-cache state)))
+    (unless (path-cache-sorted-ready-p cache)
+      (let ((names nil))
+        (maphash (lambda (k v) (declare (ignore v)) (push k names))
+                 (path-cache-commands cache))
+        (setf (path-cache-sorted-names cache) (sort names #'string<)
+              (path-cache-sorted-ready-p cache) t)))
+    (path-cache-sorted-names cache)))
 
 (defun find-in-path (name state)
+  "Resolve executable NAME via $PATH cache (verifying hit on disk or refreshing on mtime change)."
   (if (find #\/ name)
-      (let ((st (path-stat-safe name state)))
+      (let ((st (if state
+                    (path-stat-safe name state)
+                    (handler-case (sb-posix:stat name) (error () nil)))))
         (when (and st (sb-posix:s-isreg (sb-posix:stat-mode st))
                    (not (zerop (logand (sb-posix:stat-mode st) #o111))))
           name))
-      (let ((path-str (or (shell-var state "PATH") "/usr/local/bin:/usr/bin:/bin")))
-        (loop with start = 0
-              with len = (length path-str)
-              while (<= start len)
-              do (let* ((colon (position #\: path-str :start start))
-                        (dir (subseq path-str start (or colon len)))
-                        (cand (concatenate 'string (if (zerop (length dir)) "." dir) "/" name))
-                        (st (handler-case (sb-posix:stat cand) (error () nil))))
-                   (when (and st (sb-posix:s-isreg (sb-posix:stat-mode st))
-                              (not (zerop (logand (sb-posix:stat-mode st) #o111))))
-                     (return cand))
-                   (if colon (setf start (1+ colon)) (return nil)))))))
+      (let* ((cache (ensure-path-cache state))
+             (found (gethash name (path-cache-commands cache))))
+        (if found
+            (let ((fs-found (if (and (> (length found) 0) (char= (char found 0) #\/))
+                                found
+                                (glish.eval::join-path
+                                 (if state (shell-cwd state) (glish.posix:shell-getcwd))
+                                 found))))
+              (if (executable-regular-file-p fs-found)
+                  found
+                  (progn
+                    (invalidate-path-cache)
+                    (gethash name (path-cache-commands (ensure-path-cache state))))))
+            (let ((refreshed (ensure-path-cache state :check-mtimes-p t)))
+              (gethash name (path-cache-commands refreshed)))))))
+
+(define-builtin "rehash" (args state)
+  (invalidate-path-cache)
+  (ensure-path-cache state)
+  0)
 
 (define-builtin "type" (args state)
   (let ((status 0))
@@ -450,11 +601,13 @@
          (format (out-stream) "~A is a shell function~%" name))
         ((find-builtin name)
          (format (out-stream) "~A is a glish builtin~%" name))
-        ((find-in-path name state)
-         (format (out-stream) "~A is ~A~%" name (find-in-path name state)))
         (t
-         (format (err-stream) "glish: type: ~A: not found~%" name)
-         (setf status 1))))))
+         (let ((found (find-in-path name state)))
+           (if found
+               (format (out-stream) "~A is ~A~%" name found)
+               (progn
+                 (format (err-stream) "glish: type: ~A: not found~%" name)
+                 (setf status 1)))))))))
 
 (define-builtin "which" (args state)
   (let ((status 0))
