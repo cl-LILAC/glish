@@ -655,7 +655,7 @@ a readable character stream from an upstream external stage, or NIL.")
 
 ;;; Executing a single external command
 
-(defun run-external-command (argv env-overrides redirects state &key stdin-string capture-stdout-p)
+(defun run-external-command (argv env-overrides redirects state &key stdin-string capture-stdout-p background-p)
   "Spawn external ARGV via glish.posix:spawn-process.
 Returns (values exit-code captured-stdout-or-nil)."
   (multiple-value-bind (redir-actions cleanup-fds writers)
@@ -667,8 +667,13 @@ Returns (values exit-code captured-stdout-or-nil)."
           (err-wfd nil)
           (threads nil)
           (captured nil)
-          (need-stdout-capture (or capture-stdout-p (not (null *pipe-output-stream*))))
-          (need-stderr-capture (not (null *pipe-error-stream*))))
+          (need-stdout-capture (and (not background-p)
+                                    (or capture-stdout-p (not (null *pipe-output-stream*)))))
+          (need-stderr-capture (and (not background-p) (not (null *pipe-error-stream*))))
+          (job-ctrl-p (or background-p
+                          (and glish.jobs:*interactive-p*
+                               (not capture-stdout-p)
+                               (null *pipe-output-stream*)))))
       ;; Feed stdin-string if provided (and no explicit stdin redirection overrides fd 0)
       (when stdin-string
         (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
@@ -694,6 +699,8 @@ Returns (values exit-code captured-stdout-or-nil)."
                             argv
                             :env env
                             :cwd (shell-cwd state)
+                            :pgid 0
+                            :set-pgid-p job-ctrl-p
                             :fd-actions fd-actions
                             :search-path-p t
                             :reset-signals-p t)))
@@ -705,6 +712,14 @@ Returns (values exit-code captured-stdout-or-nil)."
                  ;; Feed stdin writers
                  (setf threads (start-pipe-writers writers))
                  (setf writers nil)
+                 (when background-p
+                   (let* ((cmd-str (format nil "~{~A~^ ~}" argv))
+                          (j (glish.jobs:register-job pid (list pid) cmd-str :status :running)))
+                     (setf (shell-last-bg-pid state) pid)
+                     (when glish.jobs:*interactive-p*
+                       (format (current-error-stream) "[~D] ~D~%" (glish.jobs:job-id j) pid)
+                       (finish-output (current-error-stream)))
+                     (return-from run-external-command (values 0 nil))))
                  ;; Drain stderr concurrently if both stdout and stderr are captured
                  (let ((err-thread nil))
                    (when err-rfd
@@ -729,8 +744,11 @@ Returns (values exit-code captured-stdout-or-nil)."
                        (write-string captured *pipe-output-stream*)))
                    (when err-thread (sb-thread:join-thread err-thread)))
                  (dolist (th threads) (sb-thread:join-thread th))
-                 (let* ((wr (glish.posix:wait-pid pid))
-                        (code (wait-status-to-exit-code wr)))
+                 (let ((code (if job-ctrl-p
+                                 (glish.jobs:wait-for-foreground-job
+                                  pid (list pid) (format nil "~{~A~^ ~}" argv)
+                                  :err-stream (current-error-stream))
+                                 (wait-status-to-exit-code (glish.posix:wait-pid pid)))))
                    (values code (if capture-stdout-p captured nil))))
              (glish.posix:posix-error (e)
                (let ((code (if (= (glish.posix:posix-error-errno e) 2) 127 126)))
@@ -830,16 +848,19 @@ Returns (values exit-code captured-stdout-or-nil)."
                    (null (glish.builtins:find-builtin name))
                    (null (shell-function state name))))))))))
 
-(defun eval-external-pipeline (stages state)
+(defun eval-external-pipeline (stages state &key background-p)
   "Run a multi-stage external pipeline connected directly via OS pipe(2) FDs."
   (let* ((n (length stages))
          (pipes (loop repeat (1- n)
                       collect (multiple-value-list (glish.posix:make-pipe :cloexec-p t))))
          (pids nil)
+         (cmd-parts nil)
+         (pgid 0)
          (all-writers nil)
          (cap-rfd nil)
          (cap-wfd nil)
-         (need-capture (not (null *pipe-output-stream*))))
+         (need-capture (and (not background-p) (not (null *pipe-output-stream*))))
+         (job-ctrl-p (or background-p (and glish.jobs:*interactive-p* (not need-capture)))))
     (when need-capture
       (multiple-value-bind (rfd wfd) (glish.posix:make-pipe :cloexec-p t)
         (setf cap-rfd rfd cap-wfd wfd)))
@@ -851,6 +872,7 @@ Returns (values exit-code captured-stdout-or-nil)."
                                               collect (cons (assignment-name a)
                                                             (expand-word-to-string (assignment-value a) state))))
                            (argv (expand-words (cmd-words stage) state)))
+                      (push (format nil "~{~A~^ ~}" argv) cmd-parts)
                       (multiple-value-bind (redir-actions cleanup-fds writers)
                           (build-external-redirections (cmd-redirects stage) state)
                         (let ((fd-actions nil))
@@ -866,9 +888,13 @@ Returns (values exit-code captured-stdout-or-nil)."
                                           argv
                                           :env (exported-env-list state assignments)
                                           :cwd (shell-cwd state)
+                                          :pgid pgid
+                                          :set-pgid-p job-ctrl-p
                                           :fd-actions fd-actions
                                           :search-path-p t
                                           :reset-signals-p t)))
+                                (when (and job-ctrl-p (zerop pgid))
+                                  (setf pgid pid))
                                 (push pid pids))
                             (glish.posix:posix-error (e)
                               (format (current-error-stream) "glish: ~A: ~A~%"
@@ -884,21 +910,38 @@ Returns (values exit-code captured-stdout-or-nil)."
            (when cap-wfd (ignore-errors (glish.posix:fd-close cap-wfd)) (setf cap-wfd nil))
            (let ((threads (start-pipe-writers all-writers)))
              (setf all-writers nil)
-             (when cap-rfd
-               (unwind-protect
-                    (let ((s (glish.posix:fd-read-all-string cap-rfd)))
-                      (when (> (length s) 0)
-                        (write-string s *pipe-output-stream*)))
-                 (ignore-errors (glish.posix:fd-close cap-rfd))
-                 (setf cap-rfd nil)))
-             (dolist (th threads) (sb-thread:join-thread th)))
-           (let ((statuses (loop for pid in (nreverse pids)
-                                 collect (if (< pid 0)
-                                             (- pid)
-                                             (wait-status-to-exit-code (glish.posix:wait-pid pid))))))
-             (if (getf (shell-options state) :pipefail)
-                 (or (find-if-not #'zerop statuses :from-end t) 0)
-                 (car (last statuses)))))
+             (let ((ordered-pids (nreverse pids))
+                   (cmd-str (format nil "~{~A~^ | ~}" (nreverse cmd-parts))))
+               (when background-p
+                 (let* ((live-pids (remove-if-not #'plusp ordered-pids))
+                        (j (glish.jobs:register-job pgid live-pids cmd-str :status :running)))
+                   (when live-pids
+                     (setf (shell-last-bg-pid state) (car (last live-pids))))
+                   (when glish.jobs:*interactive-p*
+                     (format (current-error-stream) "[~D] ~D~%"
+                             (glish.jobs:job-id j) (or (car (last live-pids)) pgid))
+                     (finish-output (current-error-stream)))
+                   (return-from eval-external-pipeline 0)))
+               (when cap-rfd
+                 (unwind-protect
+                      (let ((s (glish.posix:fd-read-all-string cap-rfd)))
+                        (when (> (length s) 0)
+                          (write-string s *pipe-output-stream*)))
+                   (ignore-errors (glish.posix:fd-close cap-rfd))
+                   (setf cap-rfd nil)))
+               (dolist (th threads) (sb-thread:join-thread th))
+               (if (and job-ctrl-p (> pgid 0) (every #'plusp ordered-pids))
+                   (glish.jobs:wait-for-foreground-job
+                    pgid ordered-pids cmd-str
+                    :pipefail-p (getf (shell-options state) :pipefail)
+                    :err-stream (current-error-stream))
+                   (let ((statuses (loop for pid in ordered-pids
+                                         collect (if (< pid 0)
+                                                     (- pid)
+                                                     (wait-status-to-exit-code (glish.posix:wait-pid pid))))))
+                     (if (getf (shell-options state) :pipefail)
+                         (or (find-if-not #'zerop statuses :from-end t) 0)
+                         (car (last statuses))))))))
       (dolist (p pipes)
         (ignore-errors (glish.posix:fd-close (first p)))
         (ignore-errors (glish.posix:fd-close (second p))))
@@ -1041,12 +1084,25 @@ Lisp -> Lisp stages pass live CLOS/CL objects in *PIPE-INPUT* with zero text ser
          (dolist (item (list-items node) status)
            (destructuring-bind (stmt . mode) item
              (if (eq mode :async)
-                 ;; Minimal M1 async: launch external simple-command without waiting, or thread
-                 (let ((sub (clone-shell-state state)))
-                   (sb-thread:make-thread
-                    (lambda () (eval-ast stmt sub))
-                    :name "glish-async")
-                   (setf status 0))
+                 (cond
+                   ((and (simple-command-node-p stmt) (pure-external-stage-p stmt state))
+                    (let ((assignments (loop for a in (cmd-assignments stmt)
+                                             collect (cons (assignment-name a)
+                                                           (expand-word-to-string (assignment-value a) state))))
+                          (argv (expand-words (cmd-words stmt) state)))
+                      (setf status (run-external-command argv assignments (cmd-redirects stmt)
+                                                         state :background-p t))))
+                   ((and (pipeline-node-p stmt)
+                         (every (lambda (s) (pure-external-stage-p s state))
+                                (pipeline-commands stmt)))
+                    (setf status (eval-external-pipeline (pipeline-commands stmt) state
+                                                         :background-p t)))
+                   (t
+                    (let ((sub (clone-shell-state state)))
+                      (sb-thread:make-thread
+                       (lambda () (eval-ast stmt sub))
+                       :name "glish-async")
+                      (setf status 0))))
                  (setf status (eval-ast stmt state)))
              (setf (shell-last-status state) status)
              (when (shell-exit-requested-p state)

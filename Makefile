@@ -7,7 +7,7 @@ BUILD_DIR    := build
 SHIM_SO      := $(BUILD_DIR)/libglish_spawn.so
 IMAGE        := $(BUILD_DIR)/glish
 
-.PHONY: all build-shim build-image test test-spawn test-parser test-eval clean
+.PHONY: all build-shim build-image test test-spawn test-parser test-eval test-pty clean
 
 all: build-shim build-image
 
@@ -20,6 +20,9 @@ build-shim: | $(BUILD_DIR)
 
 test: build-shim
 	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive --load tests/run-tests.lisp
+
+test-pty: build-image
+	python3 tests/test-pty.py
 
 test-spawn: build-shim
 	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive --load tests/test-spawn.lisp

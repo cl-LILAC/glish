@@ -42,8 +42,10 @@
    #:tty-raw-enter
    #:tty-raw-leave
    #:signals-init
+   #:setup-interactive-signals
    #:signal-fd
    #:signal-drain
+   #:poll-fds
    ;; Working directory & environment
    #:shell-chdir
    #:shell-getcwd
@@ -275,6 +277,97 @@
    #:select-fields
    #:env-alist
    #:pwd-path))
+
+(defpackage #:glish.jobs
+  (:use #:cl)
+  (:export
+   #:*interactive-p*
+   #:*shell-pgid*
+   #:*tty-fd*
+   #:job
+   #:make-job
+   #:job-p
+   #:job-id
+   #:job-pgid
+   #:job-pids
+   #:job-command
+   #:job-status
+   #:job-exit-code
+   #:job-notified-p
+   #:init-interactive-job-control
+   #:list-jobs
+   #:find-job
+   #:register-job
+   #:remove-job
+   #:reap-jobs
+   #:notify-completed-jobs
+   #:wait-for-foreground-job
+   #:continue-job-foreground
+   #:continue-job-background
+   #:wait-for-job-spec
+   #:kill-job-spec))
+
+(defpackage #:glish.history
+  (:use #:cl)
+  (:export
+   #:history-entry
+   #:make-history-entry
+   #:history-entry-ts
+   #:history-entry-cwd
+   #:history-entry-rc
+   #:history-entry-cmd
+   #:history-store
+   #:make-history-store
+   #:history-entries
+   #:history-file-path
+   #:default-history-path
+   #:load-history
+   #:append-history
+   #:search-history-prefix
+   #:search-history-substring
+   #:recent-history))
+
+(defpackage #:glish.complete
+  (:use #:cl)
+  (:export
+   #:completion-result
+   #:make-completion-result
+   #:completion-start
+   #:completion-end
+   #:completion-candidates
+   #:completion-common-prefix
+   #:completion-kind
+   #:complete-input))
+
+(defpackage #:glish.editor
+  (:use #:cl)
+  (:export
+   #:*editor-mode*
+   #:*prompt-fn*
+   #:*emit-osc-p*
+   #:editor-state
+   #:make-editor-state
+   #:editor-text
+   #:editor-cursor
+   #:editor-mode
+   #:editor-vi-state
+   #:editor-lisp-mode-p
+   #:editor-kill-ring
+   #:editor-history
+   #:editor-search-mode-p
+   #:editor-search-query
+   #:editor-completions
+   #:editor-done-p
+   #:editor-result
+   #:editor-eof-p
+   #:editor-aborted-p
+   #:decode-key-bytes
+   #:editor-handle-key
+   #:editor-suggestion
+   #:highlight-spans
+   #:find-matching-paren
+   #:render-editor-frame
+   #:read-interactive-line))
 
 (defpackage #:glish
   (:use #:cl)

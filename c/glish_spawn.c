@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -434,6 +435,66 @@ int glish_signals_init(void) {
 
 int glish_signal_fd(void) {
     return g_sig_pipe[0];
+}
+
+int glish_setup_interactive_signals(void) {
+    int fd = glish_signals_init();
+    if (fd < 0) {
+        return fd;
+    }
+    /* Interactive shells ignore job-control stop/tty signals so tcsetpgrp
+     * never suspends the shell itself; children restore SIG_DFL via posix_spawn. */
+    const int ignored[] = { SIGTSTP, SIGTTIN, SIGTTOU, SIGQUIT };
+    for (size_t i = 0; i < sizeof(ignored) / sizeof(ignored[0]); i++) {
+        if (signal(ignored[i], SIG_IGN) == SIG_ERR) {
+            return -errno;
+        }
+    }
+    return fd;
+}
+
+int glish_poll_fds(int fd1, int fd2, int timeout_ms) {
+    struct pollfd pfds[2];
+    nfds_t nfds = 0;
+    if (fd1 >= 0) {
+        pfds[nfds].fd = fd1;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (fd2 >= 0) {
+        pfds[nfds].fd = fd2;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+    }
+    if (nfds == 0) {
+        return 0;
+    }
+    int rc;
+    do {
+        rc = poll(pfds, nfds, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        return -errno;
+    }
+    if (rc == 0) {
+        return 0;
+    }
+    int mask = 0;
+    nfds_t idx = 0;
+    if (fd1 >= 0) {
+        if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+            mask |= 1;
+        }
+        idx++;
+    }
+    if (fd2 >= 0) {
+        if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+            mask |= 2;
+        }
+    }
+    return mask;
 }
 
 int glish_signal_drain(uint8_t *buf, int max_bytes) {

@@ -2,6 +2,8 @@
 
 (in-package #:glish.builtins)
 
+(declaim (special glish.editor:*editor-mode*))
+
 (defvar *builtins* (make-hash-table :test #'equal)
   "Registry mapping builtin command names to (lambda (args state) -> exit-code).")
 
@@ -276,12 +278,23 @@
                   (setf (getf (shell-options state) :errexit) nil)
                   (setf rest (rest rest)))
                  ((and (string= a "-o") (second rest))
-                  (when (string= (second rest) "pipefail")
-                    (setf (getf (shell-options state) :pipefail) t))
+                  (cond
+                    ((string= (second rest) "pipefail")
+                     (setf (getf (shell-options state) :pipefail) t))
+                    ((string= (second rest) "vi")
+                     (setf (getf (shell-options state) :vi) t
+                           glish.editor:*editor-mode* :vi))
+                    ((string= (second rest) "emacs")
+                     (setf (getf (shell-options state) :vi) nil
+                           glish.editor:*editor-mode* :emacs)))
                   (setf rest (cddr rest)))
                  ((and (string= a "+o") (second rest))
-                  (when (string= (second rest) "pipefail")
-                    (setf (getf (shell-options state) :pipefail) nil))
+                  (cond
+                    ((string= (second rest) "pipefail")
+                     (setf (getf (shell-options state) :pipefail) nil))
+                    ((string= (second rest) "vi")
+                     (setf (getf (shell-options state) :vi) nil
+                           glish.editor:*editor-mode* :emacs)))
                   (setf rest (cddr rest)))
                  (t
                   (setf (shell-positional-params state) (copy-list rest))
@@ -547,6 +560,107 @@
               (glish.posix:shell-chdir new-pwd)
               (sync-cwd-from-os state)))
           rc)))))
+
+;;; Job control builtins (jobs, fg, bg, wait, kill)
+
+(define-builtin "jobs" (args state)
+  (glish.jobs:reap-jobs)
+  (let ((pids-only (member "-p" args :test #'string=))
+        (long-p (member "-l" args :test #'string=))
+        (s (out-stream)))
+    (dolist (j (glish.jobs:list-jobs))
+      (cond
+        (pids-only
+         (format s "~D~%" (glish.jobs:job-pgid j)))
+        (long-p
+         (format s "[~D] ~D ~:(~A~)   ~A~%"
+                 (glish.jobs:job-id j)
+                 (glish.jobs:job-pgid j)
+                 (glish.jobs:job-status j)
+                 (glish.jobs:job-command j)))
+        (t
+         (format s "[~D] ~:(~A~)   ~A~%"
+                 (glish.jobs:job-id j)
+                 (glish.jobs:job-status j)
+                 (glish.jobs:job-command j)))))
+    (finish-output s)
+    0))
+
+(define-builtin "fg" (args state)
+  (glish.jobs:continue-job-foreground (first args) :err-stream (err-stream)))
+
+(define-builtin "bg" (args state)
+  (glish.jobs:continue-job-background (first args) :err-stream (err-stream)))
+
+(define-builtin "wait" (args state)
+  (if (null args)
+      (glish.jobs:wait-for-job-spec nil)
+      (let ((rc 0))
+        (dolist (spec args rc)
+          (setf rc (glish.jobs:wait-for-job-spec spec))))))
+
+(defun parse-signal-arg (arg)
+  (let ((s (string-upcase (if (and (> (length arg) 0) (char= (char arg 0) #\-))
+                              (subseq arg 1)
+                              arg))))
+    (when (and (>= (length s) 3) (string= s "SIG" :end1 3))
+      (setf s (subseq s 3)))
+    (cond
+      ((and (> (length s) 0) (every #'digit-char-p s)) (parse-integer s))
+      ((string= s "HUP")  glish.posix:+sighup+)
+      ((string= s "INT")  glish.posix:+sigint+)
+      ((string= s "QUIT") glish.posix:+sigquit+)
+      ((string= s "KILL") glish.posix:+sigkill+)
+      ((string= s "PIPE") glish.posix:+sigpipe+)
+      ((string= s "TERM") glish.posix:+sigterm+)
+      ((string= s "CONT") glish.posix:+sigcont+)
+      ((string= s "TSTP") glish.posix:+sigtstp+)
+      (t nil))))
+
+(define-builtin "kill" (args state)
+  (when (null args)
+    (format (err-stream) "glish: kill: usage: kill [-SIG] pid|%job...~%")
+    (return-from nil 2))
+  (let ((sig glish.posix:+sigterm+)
+        (targets args))
+    (cond
+      ((and (string= (first targets) "-s") (second targets))
+       (let ((parsed (parse-signal-arg (second targets))))
+         (unless parsed
+           (format (err-stream) "glish: kill: unknown signal ~A~%" (second targets))
+           (return-from nil 1))
+         (setf sig parsed targets (cddr targets))))
+      ((and (> (length (first targets)) 1) (char= (char (first targets) 0) #\-))
+       (let ((parsed (parse-signal-arg (first targets))))
+         (unless parsed
+           (format (err-stream) "glish: kill: unknown signal ~A~%" (first targets))
+           (return-from nil 1))
+         (setf sig parsed targets (rest targets)))))
+    (let ((rc 0))
+      (dolist (tgt targets rc)
+        (handler-case
+            (unless (zerop (glish.jobs:kill-job-spec tgt sig))
+              (format (err-stream) "glish: kill: ~A: no such process or job~%" tgt)
+              (setf rc 1))
+          (error (e)
+            (format (err-stream) "glish: kill: ~A: ~A~%" tgt e)
+            (setf rc 1)))))))
+
+(define-builtin "history" (args state)
+  (let ((store glish.history::*active-history*)
+        (s (out-stream)))
+    (when store
+      (let* ((count (if (and args (every #'digit-char-p (first args)))
+                        (parse-integer (first args))
+                        50))
+             (entries (glish.history:recent-history store count))
+             (total (length (glish.history:history-entries store)))
+             (start-num (max 1 (1+ (- total (length entries))))))
+        (loop for entry in entries
+              for num from start-num
+              do (format s "~5D  ~A~%" num (glish.history:history-entry-cmd entry)))))
+    (finish-output s)
+    0))
 
 ;;; Lisp-friendly pipeline helpers (re-exported to #:glish and #:glish-user)
 

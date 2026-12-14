@@ -111,9 +111,12 @@
 (sb-alien:define-alien-routine ("glish_tty_raw_leave" %glish-tty-raw-leave) sb-alien:int
   (fd sb-alien:int) (handle sb-alien:int))
 (sb-alien:define-alien-routine ("glish_signals_init" %glish-signals-init) sb-alien:int)
+(sb-alien:define-alien-routine ("glish_setup_interactive_signals" %glish-setup-interactive-signals) sb-alien:int)
 (sb-alien:define-alien-routine ("glish_signal_fd" %glish-signal-fd) sb-alien:int)
 (sb-alien:define-alien-routine ("glish_signal_drain" %glish-signal-drain) sb-alien:int
   (buf (* sb-alien:unsigned-char)) (max-bytes sb-alien:int))
+(sb-alien:define-alien-routine ("glish_poll_fds" %glish-poll-fds) sb-alien:int
+  (fd1 sb-alien:int) (fd2 sb-alien:int) (timeout-ms sb-alien:int))
 (sb-alien:define-alien-routine ("glish_chdir" %glish-chdir) sb-alien:int
   (path sb-alien:c-string))
 (sb-alien:define-alien-routine ("glish_getcwd" %glish-getcwd) sb-alien:int
@@ -448,9 +451,18 @@
   (ensure-shim)
   (check-rc (%glish-signals-init) "signals_init"))
 
+(defun setup-interactive-signals ()
+  (ensure-shim)
+  (check-rc (%glish-setup-interactive-signals) "setup_interactive_signals"))
+
 (defun signal-fd ()
   (ensure-shim)
   (%glish-signal-fd))
+
+(defun poll-fds (fd1 fd2 &optional (timeout-ms -1))
+  "Poll up to two FDs (pass -1 to skip an FD). Returns bitmask: bit 0 = fd1 ready, bit 1 = fd2 ready."
+  (ensure-shim)
+  (check-rc (%glish-poll-fds (or fd1 -1) (or fd2 -1) timeout-ms) "poll"))
 
 (defun signal-drain ()
   "Drain queued signal tags from the async-signal-safe self-pipe as keywords."

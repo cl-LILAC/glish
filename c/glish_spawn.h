@@ -99,10 +99,12 @@ int glish_tty_size(int fd, int *out_rows, int *out_cols);
 int glish_tty_raw_enter(int fd);
 int glish_tty_raw_leave(int fd, int handle);
 
-/* Async-signal-safe self-pipe */
+/* Async-signal-safe self-pipe & interactive job-control signals */
 int glish_signals_init(void);
+int glish_setup_interactive_signals(void);
 int glish_signal_fd(void);
 int glish_signal_drain(uint8_t *buf, int max_bytes);
+int glish_poll_fds(int fd1, int fd2, int timeout_ms);
 
 /* Working directory & environment */
 int glish_chdir(const char *path);
