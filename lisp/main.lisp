@@ -50,6 +50,7 @@
 (defun run-interactive-repl (state)
   "Run the interactive TTY REPL with job control, shared history, and pure-CL multi-line editor."
   (glish.jobs:init-interactive-job-control 0)
+  (setf glish.restarts:*interactive-restarts-p* t)
   (load-user-init-file)
   (let ((history (glish.history:load-history))
         (lisp-mode-p nil)
@@ -68,20 +69,24 @@
           (:ok
            (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or src ""))))
              (when (> (length trimmed) 0)
-               (let ((rc
-                       (handler-case
-                           (if lisp-mode-p
-                               (eval-lisp-repl-line src state)
-                               (eval-string src state))
-                         (glish.eval:shell-exit-signal (sig)
-                           (return (glish.eval:shell-exit-signal-code sig)))
-                         (glish.ast:glish-parse-error (e)
-                           (format *error-output* "glish: parse error: ~A~%"
-                                   (glish.ast:parse-error-message e))
-                           2)
-                         (error (e)
-                           (format *error-output* "glish: error: ~A~%" e)
-                           1))))
+               (let* ((t0 (get-internal-real-time))
+                      (rc
+                        (handler-case
+                            (if lisp-mode-p
+                                (eval-lisp-repl-line src state)
+                                (eval-string src state))
+                          (glish.eval:shell-exit-signal (sig)
+                            (return (glish.eval:shell-exit-signal-code sig)))
+                          (glish.ast:glish-parse-error (e)
+                            (format *error-output* "glish: parse error: ~A~%"
+                                    (glish.ast:parse-error-message e))
+                            2)
+                          (error (e)
+                            (format *error-output* "glish: error: ~A~%" e)
+                            1)))
+                      (dur-ms (truncate (* 1000 (- (get-internal-real-time) t0))
+                                        internal-time-units-per-second)))
+                 (setf glish.prompt:*last-command-duration-ms* dur-ms)
                  (when glish.editor:*emit-osc-p*
                    (ignore-errors
                      (glish.posix:fd-write-all-string

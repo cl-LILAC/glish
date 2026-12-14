@@ -202,6 +202,7 @@
       ((tok-keyword-p tok "while")      (parse-while p nil))
       ((tok-keyword-p tok "until")      (parse-while p t))
       ((tok-keyword-p tok "case")       (parse-case p))
+      ((tok-keyword-p tok "[[")         (parse-ext-test p))
       ((tok-keyword-p tok "function")   (parse-function-keyword p))
       ;; POSIX function definition: name () body
       ((and (eq (token-type tok) :word)
@@ -332,6 +333,28 @@
       (expect-keyword p "esac" :unclosed-block open-tok)
       (make-case-node :word subject :items (nreverse items)
                       :redirects (parse-trailing-redirects p)))))
+
+(defun parse-ext-test (p)
+  "Parse Bash [[ ... ]] extended conditional expression."
+  (let ((open-tok (p-advance p)) ; '[['
+        (items nil))
+    (loop
+      (let ((tok (p-peek p)))
+        (cond
+          ((tok-keyword-p tok "]]")
+           (p-advance p)
+           (return (make-ext-test-node :tokens (nreverse items)
+                                       :redirects (parse-trailing-redirects p))))
+          ((eq (token-type tok) :eof)
+           (p-incomplete p :unclosed-block "Unclosed '[[' conditional expression" open-tok))
+          ((eq (token-type tok) :newline)
+           (p-advance p))
+          ((member (token-type tok) '(:and-if :or-if :lparen :rparen :redir-in :redir-out))
+           (push (cons :op (token-value (p-advance p))) items))
+          ((eq (token-type tok) :word)
+           (push (cons :word (token-value (p-advance p))) items))
+          (t
+           (p-error p (format nil "Unexpected token ~S inside [[ ... ]]" (token-value tok)) tok)))))))
 
 (defun parse-function-posix (p)
   (let ((name (word-literal-string (token-value (p-advance p)))))

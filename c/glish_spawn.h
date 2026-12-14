@@ -115,8 +115,9 @@ int glish_unsetenv(const char *name);
 int glish_environ_count(void);
 const char *glish_environ_at(int index);
 
-/* Diagnostics */
+/* Diagnostics & POSIX ERE regex matching */
 int glish_strerror(int errnum, char *buf, size_t buflen);
+int glish_regex_match(const char *pattern, const char *text);
 
 #ifdef __cplusplus
 }

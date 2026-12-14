@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <regex.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -600,4 +601,18 @@ int glish_strerror(int errnum, char *buf, size_t buflen) {
         buf[buflen - 1] = '\0';
     }
     return 0;
+}
+
+/* POSIX Extended Regular Expression match: returns 1 on match, 0 on no match, -1 on bad regex. */
+int glish_regex_match(const char *pattern, const char *text) {
+    if (!pattern || !text) {
+        return -1;
+    }
+    regex_t re;
+    if (regcomp(&re, pattern, REG_EXTENDED | REG_NOSUB) != 0) {
+        return -1;
+    }
+    int rc = regexec(&re, text, 0, NULL, 0);
+    regfree(&re);
+    return (rc == 0) ? 1 : 0;
 }

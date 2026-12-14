@@ -344,8 +344,29 @@ Returns NIL, :eval (consumes 1 char before '('), or :splice (consumes 2 chars be
                    (push (scan-lisp-part lx (lisp-trigger-kind lx)) arg-parts))
                   (t (write-char (lex-advance lx) buf)))))))))))
 
+(defun scan-arith-source (lx)
+  "Starting at '((' inside '$((...))', scan until matching '))' and return inner expression string."
+  (let ((sp (lexer-pos lx)) (sl (lexer-line lx)) (sc (lexer-column lx))
+        (paren-depth 0))
+    (lex-advance lx) ; first '('
+    (lex-advance lx) ; second '('
+    (let ((start (lexer-pos lx)))
+      (loop
+        (when (lex-eof-p lx)
+          (lex-incomplete lx :unclosed-subst "Unclosed $((...)) arithmetic expansion" sp sl sc))
+        (let ((c (lex-peek lx)))
+          (cond
+            ((and (char= c #\)) (zerop paren-depth) (eql (lex-peek lx 1) #\)))
+             (let ((inner (subseq (lexer-input lx) start (lexer-pos lx))))
+               (lex-advance lx)
+               (lex-advance lx)
+               (return inner)))
+            ((char= c #\() (incf paren-depth) (lex-advance lx))
+            ((char= c #\)) (when (> paren-depth 0) (decf paren-depth)) (lex-advance lx))
+            (t (lex-advance lx))))))))
+
 (defun scan-dollar (lx)
-  "Scan a $ construct: $'...', ${...}, $(...), $var, or literal '$'."
+  "Scan a $ construct: $'...', ${...}, $((...)), $(...), $var, or literal '$'."
   (let ((next (lex-peek lx 1)))
     (cond
       ((eql next #\')
@@ -354,6 +375,9 @@ Returns NIL, :eval (consumes 1 char before '('), or :splice (consumes 2 chars be
        (lex-advance lx) ; $
        (lex-advance lx) ; {
        (scan-braced-var-ref lx))
+      ((and (eql next #\() (eql (lex-peek lx 2) #\())
+       (lex-advance lx) ; $
+       (make-arith-part :source (scan-arith-source lx)))
       ((eql next #\()
        (lex-advance lx) ; $
        (let ((inner (scan-cmd-subst-source lx)))
@@ -586,39 +610,61 @@ Returns NIL, :eval (consumes 1 char before '('), or :splice (consumes 2 chars be
            (lex-advance lx)
            (setf tok (make-token :type :rparen :value ")" :position sp :line sl :column sc)))
           ((char= c0 #\<)
-           (lex-advance lx)
            (cond
-             ((and (eql c1 #\<) (eql c2 #\<))
-              (lex-advance lx) (lex-advance lx)
-              (setf tok (make-token :type :herestring :value "<<<" :position sp :line sl :column sc)))
-             ((and (eql c1 #\<) (eql c2 #\-))
-              (lex-advance lx) (lex-advance lx)
-              (setf tok (make-token :type :heredoc-strip :value "<<-" :position sp :line sl :column sc)))
-             ((eql c1 #\<)
-              (lex-advance lx)
-              (setf tok (make-token :type :heredoc :value "<<" :position sp :line sl :column sc)))
-             ((eql c1 #\&)
-              (lex-advance lx)
-              (setf tok (make-token :type :redir-dup-in :value "<&" :position sp :line sl :column sc)))
-             ((eql c1 #\>)
-              (lex-advance lx)
-              (setf tok (make-token :type :redir-inout :value "<>" :position sp :line sl :column sc)))
+             ((eql c1 #\()
+              (lex-advance lx) ; <
+              (let ((inner (scan-cmd-subst-source lx)))
+                (setf tok (make-token :type :word
+                                      :value (make-word-node
+                                              :parts (list (make-proc-subst-part
+                                                            :dir :in
+                                                            :ast (parse-input inner))))
+                                      :position sp :line sl :column sc))))
              (t
-              (setf tok (make-token :type :redir-in :value "<" :position sp :line sl :column sc)))))
+              (lex-advance lx)
+              (cond
+                ((and (eql c1 #\<) (eql c2 #\<))
+                 (lex-advance lx) (lex-advance lx)
+                 (setf tok (make-token :type :herestring :value "<<<" :position sp :line sl :column sc)))
+                ((and (eql c1 #\<) (eql c2 #\-))
+                 (lex-advance lx) (lex-advance lx)
+                 (setf tok (make-token :type :heredoc-strip :value "<<-" :position sp :line sl :column sc)))
+                ((eql c1 #\<)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :heredoc :value "<<" :position sp :line sl :column sc)))
+                ((eql c1 #\&)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :redir-dup-in :value "<&" :position sp :line sl :column sc)))
+                ((eql c1 #\>)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :redir-inout :value "<>" :position sp :line sl :column sc)))
+                (t
+                 (setf tok (make-token :type :redir-in :value "<" :position sp :line sl :column sc)))))))
           ((char= c0 #\>)
-           (lex-advance lx)
            (cond
-             ((eql c1 #\>)
-              (lex-advance lx)
-              (setf tok (make-token :type :redir-append :value ">>" :position sp :line sl :column sc)))
-             ((eql c1 #\&)
-              (lex-advance lx)
-              (setf tok (make-token :type :redir-dup-out :value ">&" :position sp :line sl :column sc)))
-             ((eql c1 #\|)
-              (lex-advance lx)
-              (setf tok (make-token :type :redir-clobber :value ">|" :position sp :line sl :column sc)))
+             ((eql c1 #\()
+              (lex-advance lx) ; >
+              (let ((inner (scan-cmd-subst-source lx)))
+                (setf tok (make-token :type :word
+                                      :value (make-word-node
+                                              :parts (list (make-proc-subst-part
+                                                            :dir :out
+                                                            :ast (parse-input inner))))
+                                      :position sp :line sl :column sc))))
              (t
-              (setf tok (make-token :type :redir-out :value ">" :position sp :line sl :column sc)))))
+              (lex-advance lx)
+              (cond
+                ((eql c1 #\>)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :redir-append :value ">>" :position sp :line sl :column sc)))
+                ((eql c1 #\&)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :redir-dup-out :value ">&" :position sp :line sl :column sc)))
+                ((eql c1 #\|)
+                 (lex-advance lx)
+                 (setf tok (make-token :type :redir-clobber :value ">|" :position sp :line sl :column sc)))
+                (t
+                 (setf tok (make-token :type :redir-out :value ">" :position sp :line sl :column sc)))))))
           (t
            (setf tok (scan-word lx))))
         ;; Wire heredoc delimiter immediately after << or <<-

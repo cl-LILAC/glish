@@ -74,8 +74,8 @@ def main():
         pty_in = PtyReader(master)
 
         try:
-            # 1. Initial prompt appears with OSC 7 + OSC 133;A + glish>
-            boot = pty_in.expect(b"glish>")
+            # 1. Initial prompt appears with OSC 7 + OSC 133;A + Generix CADR Mono => ligature
+            boot = pty_in.expect(b"=>")
             assert b"\x1b]133;A\x1b\\" in boot, "Expected OSC 133;A prompt marker"
             assert b"\x1b]7;file://" in boot, "Expected OSC 7 CWD marker"
 
@@ -84,22 +84,22 @@ def main():
             res1 = pty_in.expect(b"\x1b]133;D;0\x1b\\")
             assert b"42" in res1, f"Expected 42 in output: {res1!r}"
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
-            # 3. Toggle pure λ> REPL mode with Kitty Alt+M, test multiline auto-continuation
+            # 3. Toggle pure λ=> REPL mode with Kitty Alt+M, test multiline auto-continuation
             os.write(master, b"\x1b[109;3u")  # Kitty Alt+M
-            pty_in.expect("λ>".encode("utf-8"))
+            pty_in.expect("λ=>".encode("utf-8"))
             os.write(master, b"(* 6\r")
             pty_in.expect("│".encode("utf-8"))  # Continuation line rendered!
             os.write(master, b"7)\r")
             res2 = pty_in.expect(b"\x1b]133;D;0\x1b\\")
-            assert b"42" in res2, f"Expected 42 from multiline λ> mode: {res2!r}"
+            assert b"42" in res2, f"Expected 42 from multiline λ=> mode: {res2!r}"
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect("λ>".encode("utf-8"))
+            pty_in.expect("λ=>".encode("utf-8"))
 
             # Toggle back to shell mode with Alt+M
             os.write(master, b"\x1b[109;3u")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
             # 4. Real Ctrl-Z suspend + fg resume on foreground process
             os.write(master, b"/bin/sleep 0.4\r")
@@ -109,25 +109,25 @@ def main():
             stopped = pty_in.expect(b"\x1b]133;D;")
             assert b"Stopped" in stopped, f"Expected Stopped message after Ctrl-Z: {stopped!r}"
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
             os.write(master, b"fg %1\r")
             pty_in.expect(b"\x1b]133;D;0\x1b\\")
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
             # 5. Background job + kill %1 + wait
             os.write(master, b"/bin/sleep 5 &\r")
             bg_out = pty_in.expect(b"\x1b]133;D;0\x1b\\")
             assert b"[1]" in bg_out, f"Expected [1] bg notice: {bg_out!r}"
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
             os.write(master, b"kill -KILL %1 && wait %1; echo BG_CLEAN\r")
             clean = pty_in.expect(b"\x1b]133;D;0\x1b\\")
             assert b"BG_CLEAN" in clean, f"Expected BG_CLEAN: {clean!r}"
             pty_in.expect(b"\x1b]133;A\x1b\\")
-            pty_in.expect(b"glish>")
+            pty_in.expect(b"=>")
 
             # 6. Clean EOF exit with Ctrl-D
             os.write(master, b"\x04")

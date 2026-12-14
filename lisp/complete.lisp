@@ -181,10 +181,13 @@
   (let* ((prefix (subseq text word-start cursor))
          (plen (length prefix))
          (cands nil))
-    ;; Builtins
+    ;; Builtins & defcmds
     (dolist (b (glish.builtins:builtin-names))
       (when (and (>= (length b) plen) (string= b prefix :end1 plen))
         (push b cands)))
+    (dolist (d (glish.defcmd:defcmd-names))
+      (when (and (>= (length d) plen) (string= d prefix :end1 plen))
+        (push d cands)))
     ;; Aliases & functions
     (when state
       (maphash (lambda (k v)
@@ -254,6 +257,21 @@
                               :common-prefix (compute-common-prefix sorted)
                               :kind :path))))
 
+(defun find-command-name-before (text word-start)
+  "Find the command name at the start of the current simple command containing WORD-START."
+  (let ((i (1- word-start)))
+    ;; Scan back to command boundary
+    (loop while (and (>= i 0) (not (member (char text i) '(#\| #\& #\; #\( #\Newline))))
+          do (decf i))
+    (incf i)
+    (loop while (and (< i word-start) (member (char text i) '(#\Space #\Tab)))
+          do (incf i))
+    (let ((st i))
+      (loop while (and (< i word-start) (not (shell-word-break-p (char text i))))
+            do (incf i))
+      (when (> i st)
+        (subseq text st i)))))
+
 (defun complete-input (text cursor state &key lisp-mode-p)
   "Compute context-aware completion candidates at CURSOR in TEXT."
   (let ((c (max 0 (min cursor (length text)))))
@@ -270,5 +288,14 @@
                  (not (find #\/ word))
                  (not (and (> (length word) 0) (char= (char word 0) #\~))))
             (complete-command text wstart c state))
+           ((and (> (length word) 0) (char= (char word 0) #\-))
+            (let* ((cmd-name (find-command-name-before text wstart))
+                   (flags (and cmd-name (glish.defcmd:defcmd-flag-completions cmd-name word))))
+              (if flags
+                  (make-completion-result :start wstart :end c
+                                          :candidates flags
+                                          :common-prefix (compute-common-prefix flags)
+                                          :kind :command)
+                  (complete-path text wstart c state))))
            (t
             (complete-path text wstart c state))))))))

@@ -74,6 +74,18 @@
 (defun make-lisp-splice-part (&key (source "")) (make-instance 'lisp-splice-part :source source))
 (defun lisp-splice-part-p (x) (typep x 'lisp-splice-part))
 
+(defclass arith-part ()
+  ((source :initarg :source :initform "" :accessor arith-source)))
+(defun make-arith-part (&key (source "")) (make-instance 'arith-part :source source))
+(defun arith-part-p (x) (typep x 'arith-part))
+
+(defclass proc-subst-part ()
+  ((dir :initarg :dir :initform :in  :accessor proc-subst-dir) ; :in for <(...), :out for >(...)
+   (ast :initarg :ast :initform nil  :accessor proc-subst-ast)))
+(defun make-proc-subst-part (&key (dir :in) ast)
+  (make-instance 'proc-subst-part :dir dir :ast ast))
+(defun proc-subst-part-p (x) (typep x 'proc-subst-part))
+
 ;;; Redirections & Assignments
 
 (defclass redirect-node ()
@@ -183,3 +195,10 @@
 (defun make-function-def-node (&key (name "") body redirects)
   (make-instance 'function-def-node :name name :body body :redirects redirects))
 (defun function-def-node-p (x) (typep x 'function-def-node))
+
+(defclass ext-test-node ()
+  ((tokens    :initarg :tokens    :initform nil :accessor ext-test-tokens)
+   (redirects :initarg :redirects :initform nil :accessor ext-test-redirects)))
+(defun make-ext-test-node (&key tokens redirects)
+  (make-instance 'ext-test-node :tokens tokens :redirects redirects))
+(defun ext-test-node-p (x) (typep x 'ext-test-node))

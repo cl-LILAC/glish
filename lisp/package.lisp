@@ -46,6 +46,7 @@
    #:signal-fd
    #:signal-drain
    #:poll-fds
+   #:regex-match-p
    ;; Working directory & environment
    #:shell-chdir
    #:shell-getcwd
@@ -112,6 +113,20 @@
    #:lisp-splice-part
    #:make-lisp-splice-part
    #:lisp-splice-part-p
+   #:arith-part
+   #:make-arith-part
+   #:arith-part-p
+   #:arith-source
+   #:proc-subst-part
+   #:make-proc-subst-part
+   #:proc-subst-part-p
+   #:proc-subst-dir
+   #:proc-subst-ast
+   #:ext-test-node
+   #:make-ext-test-node
+   #:ext-test-node-p
+   #:ext-test-tokens
+   #:ext-test-redirects
    ;; Redirections & assignments
    #:redirect-node
    #:make-redirect-node
@@ -369,6 +384,87 @@
    #:render-editor-frame
    #:read-interactive-line))
 
+(defpackage #:glish.prompt
+  (:use #:cl)
+  (:export
+   #:*prompt-theme*
+   #:*prompt-segments*
+   #:*rprompt-segments*
+   #:*last-command-duration-ms*
+   #:*use-ps1-fallback-p*
+   #:define-prompt-segment
+   #:use-prompt-theme
+   #:available-prompt-themes
+   #:render-ps1
+   #:render-prompt
+   #:render-rprompt))
+
+(defpackage #:glish.data
+  (:use #:cl)
+  (:export
+   #:*pretty-tables-p*
+   #:os-process
+   #:proc-pid
+   #:proc-name
+   #:proc-state
+   #:proc-rss-mb
+   #:proc-cmdline
+   #:file-entry
+   #:file-name
+   #:file-kind
+   #:file-size
+   #:file-mode
+   #:file-mtime
+   #:tabular-object-p
+   #:object-columns
+   #:format-table
+   #:ps
+   #:ls*
+   #:from-json
+   #:to-json
+   #:sort-by
+   #:group-by
+   #:take))
+
+(defpackage #:glish.defcmd
+  (:use #:cl)
+  (:export
+   #:*defcmds*
+   #:defcmd-entry
+   #:defcmd-entry-name
+   #:defcmd-entry-doc
+   #:defcmd-entry-positionals
+   #:defcmd-entry-options
+   #:defcmd-entry-fn
+   #:defcmd
+   #:find-defcmd
+   #:defcmd-names
+   #:format-defcmd-help
+   #:parse-defcmd-args
+   #:call-defcmd
+   #:defcmd-flag-completions))
+
+(defpackage #:glish.restarts
+  (:use #:cl)
+  (:export
+   #:*interactive-restarts-p*
+   #:*restart-reader-fn*
+   #:*restart-output-stream*
+   #:glish-shell-error
+   #:glish-command-not-found
+   #:command-not-found-name
+   #:glish-path-not-found
+   #:path-not-found-path
+   #:glish-permission-denied
+   #:permission-denied-path
+   #:permission-denied-op
+   #:abort-command
+   #:retry-command
+   #:skip-item
+   #:prompt-and-invoke-restart
+   #:with-shell-restarts
+   #:map-with-restarts))
+
 (defpackage #:glish
   (:use #:cl)
   (:import-from #:glish.eval
@@ -384,6 +480,45 @@
                 #:select-fields
                 #:env-alist
                 #:pwd-path)
+  (:import-from #:glish.prompt
+                #:*prompt-theme*
+                #:*prompt-segments*
+                #:*rprompt-segments*
+                #:define-prompt-segment
+                #:use-prompt-theme
+                #:available-prompt-themes)
+  (:import-from #:glish.data
+                #:*pretty-tables-p*
+                #:os-process
+                #:proc-pid
+                #:proc-name
+                #:proc-state
+                #:proc-rss-mb
+                #:proc-cmdline
+                #:file-entry
+                #:file-name
+                #:file-kind
+                #:file-size
+                #:file-mode
+                #:file-mtime
+                #:ps
+                #:ls*
+                #:from-json
+                #:to-json
+                #:sort-by
+                #:group-by
+                #:take)
+  (:import-from #:glish.defcmd
+                #:defcmd
+                #:find-defcmd
+                #:defcmd-names)
+  (:import-from #:glish.restarts
+                #:*interactive-restarts-p*
+                #:with-shell-restarts
+                #:map-with-restarts
+                #:abort-command
+                #:retry-command
+                #:skip-item)
   (:export
    #:+version+
    #:*pipe-input*
@@ -397,6 +532,41 @@
    #:select-fields
    #:env-alist
    #:pwd-path
+   #:*prompt-theme*
+   #:*prompt-segments*
+   #:*rprompt-segments*
+   #:define-prompt-segment
+   #:use-prompt-theme
+   #:available-prompt-themes
+   #:*pretty-tables-p*
+   #:os-process
+   #:proc-pid
+   #:proc-name
+   #:proc-state
+   #:proc-rss-mb
+   #:proc-cmdline
+   #:file-entry
+   #:file-name
+   #:file-kind
+   #:file-size
+   #:file-mode
+   #:file-mtime
+   #:ps
+   #:ls*
+   #:from-json
+   #:to-json
+   #:sort-by
+   #:group-by
+   #:take
+   #:defcmd
+   #:find-defcmd
+   #:defcmd-names
+   #:*interactive-restarts-p*
+   #:with-shell-restarts
+   #:map-with-restarts
+   #:abort-command
+   #:retry-command
+   #:skip-item
    #:glish-main))
 
 (defpackage #:glish-user

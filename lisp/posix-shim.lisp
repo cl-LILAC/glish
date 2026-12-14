@@ -132,6 +132,8 @@
   (index sb-alien:int))
 (sb-alien:define-alien-routine ("glish_strerror" %glish-strerror) sb-alien:int
   (errnum sb-alien:int) (buf (* sb-alien:char)) (buflen sb-alien:unsigned-long))
+(sb-alien:define-alien-routine ("glish_regex_match" %glish-regex-match) sb-alien:int
+  (pattern sb-alien:c-string) (text sb-alien:c-string))
 
 ;;; Library loader
 
@@ -515,3 +517,12 @@
     (loop for i from 0 below n
           for entry = (%glish-environ-at i)
           when entry collect entry)))
+
+(defun regex-match-p (pattern text)
+  "Match POSIX Extended Regular Expression PATTERN against TEXT. Returns T, NIL, or signals error on invalid regex."
+  (ensure-shim)
+  (let ((rc (%glish-regex-match pattern text)))
+    (cond
+      ((= rc 1) t)
+      ((= rc 0) nil)
+      (t (error "Invalid regular expression: ~S" pattern)))))

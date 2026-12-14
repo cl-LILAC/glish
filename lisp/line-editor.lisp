@@ -817,6 +817,7 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
 
 (defun command-exists-p (name state)
   (or (member name *shell-keywords* :test #'string=)
+      (not (null (glish.defcmd:find-defcmd name)))
       (not (null (glish.builtins:find-builtin name)))
       (and state (not (null (glish.env:shell-alias state name))))
       (and state (not (null (glish.env:shell-function state name))))
@@ -1018,31 +1019,14 @@ Returns (values key-event next-index). Returns (values NIL start) if incomplete.
     count))
 
 (defun default-prompt (state lisp-mode-p &optional vi-mode-tag)
-  "Build a crisp default prompt showing shortened CWD, exit badge, jobs, and mode."
-  (let* ((cwd (if state (glish.env:shell-cwd state) (glish.posix:shell-getcwd)))
-         (home (and state (glish.env:shell-var state "HOME")))
-         (disp-cwd (if (and home (> (length home) 0)
-                            (>= (length cwd) (length home))
-                            (string= cwd home :end1 (length home)))
-                       (concatenate 'string "~" (subseq cwd (length home)))
-                       cwd))
-         (rc (if state (glish.env:shell-last-status state) 0))
-         (njobs (length (glish.jobs:list-jobs)))
-         (esc (code-char 27)))
-    (with-output-to-string (out)
-      (when (> njobs 0)
-        (format out "~C[33m[~D]~C[0m " esc njobs esc))
-      (format out "~C[36m~A~C[0m " esc disp-cwd esc)
-      (unless (zerop rc)
-        (format out "~C[31m[~D]~C[0m " esc rc esc))
-      (when vi-mode-tag
-        (format out "~C[90m~A~C[0m " esc vi-mode-tag esc))
-      (if lisp-mode-p
-          (format out "~C[1;35m~C>~C[0m " esc +lambda-char+ esc)
-          (format out "~C[1;32mglish>~C[0m " esc esc)))))
+  "Delegate to glish.prompt:render-prompt (themes: :lilac, :powerline, :minimal, plus PS1 fallback)."
+  (glish.prompt:render-prompt state
+                              :lisp-mode-p lisp-mode-p
+                              :vi-tag vi-mode-tag
+                              :jobs-count (length (glish.jobs:list-jobs))))
 
-(defun render-editor-frame (ed prompt-str cols &key (prev-cursor-row 0))
-  "Build a single ANSI frame string for ED.
+(defun render-editor-frame (ed prompt-str cols &key (prev-cursor-row 0) rprompt-str)
+  "Build a single ANSI frame string for ED (including optional right-aligned RPROMPT-STR).
 Returns (values frame-string new-cursor-row)."
   (let* ((txt (editor-state-text ed))
          (cur (editor-state-cursor ed))
@@ -1057,7 +1041,8 @@ Returns (values frame-string new-cursor-row)."
          (out (make-string-output-stream))
          (total-rows 1)
          (cur-row 0)
-         (cur-col prompt-w))
+         (cur-col prompt-w)
+         (first-row-end-col prompt-w))
     (dolist (sp spans)
       (destructuring-bind (s e st) sp
         (loop for idx from s below (min e (length txt))
@@ -1084,6 +1069,7 @@ Returns (values frame-string new-cursor-row)."
                    (setf cur-row row cur-col col))
                  (cond
                    ((char= ch #\Newline)
+                    (when (zerop row) (setf first-row-end-col col))
                     (set-ansi nil)
                     (format out "~C~C~C[90m~A~C[0m" #\Return #\Newline esc cont-prefix esc)
                     (incf row)
@@ -1095,6 +1081,7 @@ Returns (values frame-string new-cursor-row)."
                       (write-char ch out)
                       (incf col)
                       (when (and (> cols 0) (>= col cols))
+                        (when (zerop row) (setf first-row-end-col cols))
                         (incf row)
                         (setf col 0))))))
         (when (= cur (length txt))
@@ -1103,10 +1090,21 @@ Returns (values frame-string new-cursor-row)."
         (let ((sugg (editor-suggestion ed)))
           (when sugg
             (set-ansi "90")
-            (let ((avail (max 0 (- cols col 1))))
-              (write-string (subseq sugg 0 (min (length sugg) avail)) out))))
+            (let* ((avail (max 0 (- cols col 1)))
+                   (shown (subseq sugg 0 (min (length sugg) avail))))
+              (write-string shown out)
+              (incf col (length shown)))))
+        (when (zerop row)
+          (setf first-row-end-col col))
         (set-ansi nil)
         (setf total-rows (1+ row))))
+    ;; Draw right-aligned RPROMPT on row 0 if there is comfortable space (>= 2 cols gap)
+    (when (and rprompt-str (> (length rprompt-str) 0) (> cols 0) (= total-rows 1))
+      (let ((rlen (strip-ansi-length rprompt-str)))
+        (when (and (> rlen 0) (<= (+ first-row-end-col 2 rlen) cols))
+          (let ((pad (- cols first-row-end-col rlen)))
+            (dotimes (k pad) (write-char #\Space out))
+            (write-string rprompt-str out)))))
     ;; Optional Ctrl-R search bar or completion menu below input
     (let ((extra-rows 0))
       (cond
@@ -1169,6 +1167,11 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
                    (handler-case (funcall *prompt-fn* shell-state (editor-state-lisp-mode-p ed))
                      (error () (default-prompt shell-state (editor-state-lisp-mode-p ed) vi-tag)))
                    (default-prompt shell-state (editor-state-lisp-mode-p ed) vi-tag))))
+           (compute-rprompt ()
+             (unless *prompt-fn*
+               (glish.prompt:render-rprompt shell-state
+                                            :lisp-mode-p (editor-state-lisp-mode-p ed)
+                                            :jobs-count (length (glish.jobs:list-jobs)))))
            (term-cols ()
              (handler-case
                  (multiple-value-bind (r c) (glish.posix:tty-size tty-fd)
@@ -1189,7 +1192,9 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
                  (setf (editor-state-needs-clear-p ed) nil
                        prev-row 0))
                (multiple-value-bind (frame new-row)
-                   (render-editor-frame ed (compute-prompt) (term-cols) :prev-cursor-row prev-row)
+                   (render-editor-frame ed (compute-prompt) (term-cols)
+                                        :prev-cursor-row prev-row
+                                        :rprompt-str (compute-rprompt))
                  (tty-write out-fd frame)
                  (setf prev-row new-row))
                (when (editor-state-done-p ed)
