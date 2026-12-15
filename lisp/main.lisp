@@ -392,41 +392,94 @@ and heredocs avoid O(L^2) copying and re-parsing."
         (format *error-output* "glish: ~A: ~A~%" path (glish.ast:parse-error-message e))
         2))))
 
+(defun %parse-glish-cli-args (argv)
+  "Parse standard POSIX/login shell flags (-l/--login, -i/--interactive, -c, -lc,
+-h/--help, -v/--version, --) so login, agetty, sshd, foot, and side2 invoke glish cleanly.
+Returns (values mode rest-args login-p interactive-p)."
+  (let ((tail argv)
+        (argv0 (first sb-ext:*posix-argv*))
+        (login-p nil)
+        (interactive-p nil)
+        (command-mode nil))
+    (when (and (stringp argv0) (> (length argv0) 0) (char= (char argv0 0) #\-))
+      (setf login-p t))
+    (loop while tail do
+      (let ((arg (first tail)))
+        (cond
+          ((or (string= arg "-h") (string= arg "--help"))
+           (return-from %parse-glish-cli-args (values :help nil login-p interactive-p)))
+          ((or (string= arg "-v") (string= arg "--version"))
+           (return-from %parse-glish-cli-args (values :version nil login-p interactive-p)))
+          ((string= arg "--")
+           (pop tail)
+           (return))
+          ((or (string= arg "-l") (string= arg "--login"))
+           (setf login-p t)
+           (pop tail))
+          ((or (string= arg "-i") (string= arg "--interactive"))
+           (setf interactive-p t)
+           (pop tail))
+          ((string= arg "-c")
+           (setf command-mode t)
+           (pop tail)
+           (return))
+          ;; Combined short flags like -lc, -cl, -il, -li, -ilc, -ic
+          ((and (>= (length arg) 2)
+                (char= (char arg 0) #\-)
+                (char/= (char arg 1) #\-)
+                (every (lambda (ch) (find ch "lic")) (subseq arg 1)))
+           (loop for ch across (subseq arg 1) do
+             (case ch
+               (#\l (setf login-p t))
+               (#\i (setf interactive-p t))
+               (#\c (setf command-mode t))))
+           (pop tail)
+           (when command-mode (return)))
+          (t
+           (return)))))
+    (cond
+      (command-mode (values :command tail login-p interactive-p))
+      ((null tail)  (values :repl nil login-p interactive-p))
+      (t            (values :script tail login-p interactive-p)))))
+
 (defun glish-main (&optional (argv (rest sb-ext:*posix-argv*)))
   "Standalone CLI entrypoint for glish."
   (glish.posix:load-posix-shim)
-  (let ((exit-code
-          (cond
-            ((null argv)
-             (let ((state (glish.env:make-shell-state)))
-               (if (glish.posix:isa-tty-p 0)
-                   (run-interactive-repl state)
-                   (run-noninteractive-stdin state))))
-            ((or (string= (first argv) "-h") (string= (first argv) "--help"))
-             (print-usage)
-             0)
-            ((or (string= (first argv) "-v") (string= (first argv) "--version"))
-             (format t "glish ~A (SBCL ~A)~%" +version+ (lisp-implementation-version))
-             0)
-            ((string= (first argv) "-c")
-             (if (null (second argv))
-                 (progn
-                   (format *error-output* "glish: -c: option requires an argument~%")
-                   2)
-                 (let* ((cmd (second argv))
-                        (script-name (or (third argv) "glish"))
-                        (params (cdddr argv))
-                        (state (glish.env:make-shell-state
-                                :script-name script-name
-                                :positional-params params)))
-                   (handler-case
-                       (eval-string cmd state)
-                     (glish.eval:shell-exit-signal (sig)
-                       (glish.eval:shell-exit-signal-code sig))
-                     (glish.ast:glish-parse-error (e)
-                       (format *error-output* "glish: parse error: ~A~%"
-                               (glish.ast:parse-error-message e))
-                       2)))))
-            (t
-             (run-script-file (first argv) (rest argv))))))
-    (sb-ext:exit :code (if (integerp exit-code) exit-code 0))))
+  (multiple-value-bind (mode rest-args login-p interactive-p)
+      (%parse-glish-cli-args argv)
+    (declare (ignore login-p))
+    (let ((exit-code
+            (case mode
+              (:help
+               (print-usage)
+               0)
+              (:version
+               (format t "glish ~A (SBCL ~A)~%" +version+ (lisp-implementation-version))
+               0)
+              (:repl
+               (let ((state (glish.env:make-shell-state)))
+                 (if (or interactive-p (glish.posix:isa-tty-p 0))
+                     (run-interactive-repl state)
+                     (run-noninteractive-stdin state))))
+              (:command
+               (if (null (first rest-args))
+                   (progn
+                     (format *error-output* "glish: -c: option requires an argument~%")
+                     2)
+                   (let* ((cmd (first rest-args))
+                          (script-name (or (second rest-args) "glish"))
+                          (params (cddr rest-args))
+                          (state (glish.env:make-shell-state
+                                  :script-name script-name
+                                  :positional-params params)))
+                     (handler-case
+                         (eval-string cmd state)
+                       (glish.eval:shell-exit-signal (sig)
+                         (glish.eval:shell-exit-signal-code sig))
+                       (glish.ast:glish-parse-error (e)
+                         (format *error-output* "glish: parse error: ~A~%"
+                                 (glish.ast:parse-error-message e))
+                         2)))))
+              (:script
+               (run-script-file (first rest-args) (rest rest-args))))))
+      (sb-ext:exit :code (if (integerp exit-code) exit-code 0)))))

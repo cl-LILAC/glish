@@ -143,10 +143,18 @@
         (exe-path (first sb-ext:*posix-argv*)))
     (when explicit-path (push explicit-path cands))
     (when (and env-path (> (length env-path) 0)) (push env-path cands))
-    (when exe-path
-      (let* ((resolved (or (ignore-errors (truename exe-path)) (pathname exe-path)))
-             (dir (make-pathname :name nil :type nil :defaults resolved))
-             (near (merge-pathnames "libglish_spawn.so" dir)))
+    (when (and exe-path (> (length exe-path) 0) (char/= (char exe-path 0) #\-))
+      (let* ((resolved (or (ignore-errors (truename exe-path)) (ignore-errors (pathname exe-path))))
+             (dir (when resolved (make-pathname :name nil :type nil :defaults resolved)))
+             (near (when dir (merge-pathnames "libglish_spawn.so" dir))))
+        (when near
+          (push (namestring near) cands))))
+    ;; Also resolve via /proc/self/exe / *core-pathname* when login/sshd sets argv[0]="-glish"
+    (let* ((self-exe (or (ignore-errors (truename "/proc/self/exe"))
+                         (and (boundp 'sb-ext:*core-pathname*) sb-ext:*core-pathname*)))
+           (dir (when self-exe (make-pathname :name nil :type nil :defaults self-exe)))
+           (near (when dir (merge-pathnames "libglish_spawn.so" dir))))
+      (when near
         (push (namestring near) cands)))
     (push (namestring (merge-pathnames "build/libglish_spawn.so" *default-pathname-defaults*)) cands)
     (push "build/libglish_spawn.so" cands)
@@ -158,10 +166,11 @@
   (when (and *shim-loaded-p* (null path))
     (return-from load-posix-shim t))
   (dolist (cand (candidate-shim-paths path))
-    (when (probe-file cand)
-      (sb-alien:load-shared-object (truename cand))
-      (setf *shim-loaded-p* t)
-      (return-from load-posix-shim t)))
+    (let ((found (ignore-errors (probe-file cand))))
+      (when found
+        (sb-alien:load-shared-object (truename found) :dont-save t)
+        (setf *shim-loaded-p* t)
+        (return-from load-posix-shim t))))
   (error "Could not locate libglish_spawn.so (searched: ~{~A~^, ~})"
          (candidate-shim-paths path)))
 
