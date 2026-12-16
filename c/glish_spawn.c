@@ -595,11 +595,17 @@ int glish_strerror(int errnum, char *buf, size_t buflen) {
     if (!buf || buflen == 0) {
         return -EINVAL;
     }
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
     char *msg = strerror_r(errnum, buf, buflen);
     if (msg != buf) {
         strncpy(buf, msg, buflen - 1);
         buf[buflen - 1] = '\0';
     }
+#else
+    if (strerror_r(errnum, buf, buflen) != 0) {
+        snprintf(buf, buflen, "errno %d", errnum);
+    }
+#endif
     return 0;
 }
 
