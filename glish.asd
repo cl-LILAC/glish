@@ -24,3 +24,14 @@
      (:file "complete")
      (:file "line-editor")
      (:file "main")))))
+
+(asdf:defsystem "glish/side2"
+  :description "Optional read-only SIDE2 fleet inspection commands for glish (via cl-side2)"
+  :version "0.1.0"
+  :depends-on ("glish" "cl-side2")
+  :serial t
+  :components
+  ((:module "lisp"
+    :serial t
+    :components
+    ((:file "side2")))))

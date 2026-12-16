@@ -14,6 +14,7 @@
 
 (let ((results nil))
   (flet ((run-suite (rel-path fn-pkg fn-name)
+           (sb-ext:gc :full t)
            (let ((path (merge-pathnames rel-path *load-truename*)))
              (load path)
              (let* ((pkg (find-package fn-pkg))
@@ -30,7 +31,8 @@
     (run-suite "test-polish.lisp"   "GLISH.TEST-POLISH"   "RUN-POLISH-TESTS")
     (run-suite "test-defcmd.lisp"   "GLISH.TEST-DEFCMD"   "RUN-DEFCMD-TESTS")
     (run-suite "test-restarts.lisp" "GLISH.TEST-RESTARTS" "RUN-RESTARTS-TESTS")
-    (run-suite "test-perf.lisp"     "GLISH.TEST-PERF"     "RUN-PERF-TESTS"))
+    (run-suite "test-perf.lisp"     "GLISH.TEST-PERF"     "RUN-PERF-TESTS")
+    (run-suite "test-side2.lisp"    "GLISH.TEST-SIDE2"    "RUN-SIDE2-TESTS"))
   (let ((failed (remove-if #'cdr results)))
     (format t "~&~%=== glish Master Suite Summary ===~%")
     (dolist (r (nreverse results))
