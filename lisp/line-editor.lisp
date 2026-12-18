@@ -353,7 +353,8 @@ movements and repeated frame renders do not rescan history."
                (> (length txt) 0)
                (= cur (length txt))
                (not (find #\Newline txt))
-               (not (editor-state-search-mode-p ed)))
+               (not (editor-state-search-mode-p ed))
+               (not (editor-state-completions ed)))
       (let ((rev (glish.history:history-store-revision store))
             (hlen (length (glish.history:history-entries store))))
         (when (and (eq store (editor-state-sugg-cache-store ed))
@@ -491,60 +492,47 @@ movements and repeated frame renders do not rescan history."
 
 ;;; Tab completion action
 
-(defun apply-completion-choice (ed res choice &key add-space-p)
+(defun apply-completion-choice (ed res choice)
   (let* ((txt (editor-state-text ed))
          (s (glish.complete:completion-start res))
          (e (glish.complete:completion-end res))
-         (suffix (if (and add-space-p
+         (suffix (if (and (= (editor-cursor ed) (length txt))
                           (not (eq (glish.complete:completion-kind res) :lisp))
-                          (not (and (> (length choice) 0)
-                                    (char= (char choice (1- (length choice))) #\/))))
-                     " "
-                     ""))
-         (rep (concatenate 'string choice suffix)))
+                          (not (and (plusp s) (char= #\" (char txt (1- s)))))
+                          (not (member (char choice (1- (length choice))) '(#\/ #\:))))
+                     " " "")))
     (push-undo ed)
-    (setf (editor-state-text ed) (concatenate 'string (subseq txt 0 s) rep (subseq txt e))
-          (editor-state-cursor ed) (+ s (length rep)))))
+    (setf (editor-state-text ed) (concatenate 'string (subseq txt 0 s) choice suffix (subseq txt e))
+          (editor-state-cursor ed) (+ s (length choice) (length suffix))
+          (editor-state-hist-index ed) nil)))
 
 (defun handle-tab-complete (ed &key reverse-p)
-  (let ((prev (editor-state-completions ed)))
-    (cond
-      ;; Cycle existing multi-candidate menu
-      ((and prev (> (length (glish.complete:completion-candidates prev)) 1))
-       (let* ((cands (glish.complete:completion-candidates prev))
-              (n (length cands))
-              (next-idx (mod (+ (editor-state-comp-index ed) (if reverse-p -1 1)) n))
-              (choice (nth next-idx cands)))
-         (setf (editor-state-comp-index ed) next-idx)
-         (let* ((txt (editor-state-text ed))
-                (s (glish.complete:completion-start prev))
-                (old-end (editor-state-cursor ed)))
-           (setf (editor-state-text ed)
-                 (concatenate 'string (subseq txt 0 s) choice (subseq txt old-end))
-                 (editor-state-cursor ed) (+ s (length choice))
-                 (glish.complete:completion-end prev) (+ s (length choice))))))
-      (t
-       (let* ((res (glish.complete:complete-input (editor-state-text ed)
-                                                  (editor-state-cursor ed)
-                                                  (editor-state-shell-state ed)
-                                                  :lisp-mode-p (editor-state-lisp-mode-p ed)))
-              (cands (glish.complete:completion-candidates res)))
-         (cond
-           ((null cands)
-            (clear-transient-ui ed))
-           ((= (length cands) 1)
-            (clear-transient-ui ed)
-            (apply-completion-choice ed res (first cands) :add-space-p t))
-           (t
-            (let ((cp (glish.complete:completion-common-prefix res))
-                  (typed-len (- (glish.complete:completion-end res)
-                                (glish.complete:completion-start res))))
-              (when (> (length cp) typed-len)
-                (apply-completion-choice ed res cp :add-space-p nil)
-                (setf (glish.complete:completion-end res)
-                      (+ (glish.complete:completion-start res) (length cp))))
-              (setf (editor-state-completions ed) res
-                    (editor-state-comp-index ed) -1)))))))))
+  (let* ((result (glish.complete:complete-input (editor-state-text ed)
+                                                (editor-state-cursor ed)
+                                                (editor-state-shell-state ed)
+                                                :lisp-mode-p (editor-state-lisp-mode-p ed)))
+         (count (length (glish.complete:completion-items result))))
+    (when (plusp count)
+      (setf (editor-state-completions ed) result
+            (editor-state-comp-index ed) (if reverse-p (1- count) 0)))))
+
+(defun handle-completion-key (ed key)
+  "Return true when the menu consumed KEY. Browsing never mutates the input."
+  (let* ((result (editor-state-completions ed))
+         (items (glish.complete:completion-items result))
+         (index (editor-state-comp-index ed)))
+    (case (first key)
+      ((:tab :down :right :shift-tab :up :left)
+       (let ((delta (if (member (first key) '(:shift-tab :up :left)) -1 1)))
+         (setf (editor-state-comp-index ed) (mod (+ index delta) (length items))))
+       t)
+      (:enter
+       (clear-transient-ui ed)
+       (apply-completion-choice ed result (glish.complete:candidate-text (aref items index)))
+       t)
+      (otherwise
+       (clear-transient-ui ed)
+       (or (eq (first key) :escape) (equal key '(:ctrl #\g)))))))
 
 ;;; Ctrl-R Reverse Incremental Search
 
@@ -700,6 +688,8 @@ movements and repeated frame renders do not rescan history."
 
 (defun editor-handle-key (ed key)
   "Apply decoded KEY event to EDITOR-STATE ED."
+  (when (and (editor-state-completions ed) (handle-completion-key ed key))
+    (return-from editor-handle-key))
   (when (editor-state-search-mode-p ed)
     (return-from editor-handle-key (handle-search-key ed key)))
   (when (and (eq (editor-state-mode ed) :vi)
@@ -1051,7 +1041,7 @@ movements and repeated frame renders do not rescan history."
                                      (incf i 2) (return))
                                     (t (incf i)))))
                         (t (incf i))))))
-                 (t (incf count) (incf i)))))
+                 (t (incf count (cell-width c)) (incf i)))))
     count))
 
 (defun default-prompt (state lisp-mode-p &optional vi-mode-tag)
@@ -1061,15 +1051,30 @@ movements and repeated frame renders do not rescan history."
                               :vi-tag vi-mode-tag
                               :jobs-count (length (glish.jobs:list-jobs))))
 
-(defun render-editor-frame (ed prompt-str cols &key (prev-cursor-row 0) rprompt-str)
-  "Build a single ANSI frame string for ED (including optional right-aligned RPROMPT-STR).
-Returns (values frame-string new-cursor-row)."
+(defun render-editor-frame (ed prompt-str cols &key (prev-cursor-row 0) rprompt-str
+                                               (rows 24) prev-panel)
+  "Return the ANSI frame, new cursor row and optional panel for the next redraw."
+  ;; While browsing, only the selection can change. A resize, new query or
+  ;; dismissal takes the full redraw path, erasing the old panel with ED.
+  (when (and prev-panel (eq (editor-completions ed) (panel-result prev-panel))
+             (= cols (panel-cols prev-panel)) (= rows (panel-rows prev-panel)))
+    (let ((panel (copy-panel prev-panel)))
+      (setf (panel-lines panel)
+            (completion-panel-lines (editor-completions ed) (editor-state-comp-index ed)
+                                    cols (- rows prev-cursor-row (panel-offset panel) 1)))
+      (return-from render-editor-frame
+        (values (with-output-to-string (out)
+                  (format out "~C[?25l" #\Escape)
+                  (draw-panel out panel prev-panel)
+                  (format out "~C[?25h" #\Escape))
+                prev-cursor-row panel))))
   (let* ((txt (editor-state-text ed))
          (cur (editor-state-cursor ed))
          (esc (code-char 27))
          (prompt-w (strip-ansi-length prompt-str))
-         (cont-prefix "  │ ")
-         (cont-w 4)
+         (cont-prefix (if (> cols 4) "  │ " ""))
+         (cont-w (length cont-prefix))
+         (panel nil)
          (spans (highlight-spans txt (editor-state-shell-state ed)
                                  :lisp-mode-p (editor-state-lisp-mode-p ed)))
          (paren-pair (find-matching-paren txt cur))
@@ -1090,9 +1095,11 @@ Returns (values frame-string new-cursor-row)."
     (format out "~C~C[J" #\Return esc)
     ;; Draw prompt + highlighted multi-line buffer
     (write-string prompt-str out)
-    (let ((row 0)
-          (col prompt-w)
+    (let ((row (if (plusp cols) (floor prompt-w cols) 0))
+          (col (if (plusp cols) (mod prompt-w cols) prompt-w))
           (active-ansi nil))
+      (when (and (plusp row) (zerop col))
+        (format out "~C~C" #\Return #\Newline))
       (flet ((set-ansi (code)
                (unless (equal code active-ansi)
                  (if code
@@ -1115,11 +1122,13 @@ Returns (values frame-string new-cursor-row)."
                            (code (if match-p "1;7;35" (style-ansi-code (aref style-map i)))))
                       (set-ansi code)
                       (write-char ch out)
-                      (incf col)
+                      (incf col (cell-width ch))
                       (when (and (> cols 0) (>= col cols))
+                        ;; Force deferred autowrap before any cursor motion.
+                        (when (= col cols) (format out "~C~C" #\Return #\Newline))
                         (when (zerop row) (setf first-row-end-col cols))
                         (incf row)
-                        (setf col 0))))))
+                        (setf col (if (> col cols) (cell-width ch) 0)))))))
         (when (= cur (length txt))
           (setf cur-row row cur-col col))
         ;; Inline ghost autosuggestion
@@ -1127,9 +1136,9 @@ Returns (values frame-string new-cursor-row)."
           (when sugg
             (set-ansi "90")
             (let* ((avail (max 0 (- cols col 1)))
-                   (shown (subseq sugg 0 (min (length sugg) avail))))
+                   (shown (fit-text sugg avail)))
               (write-string shown out)
-              (incf col (length shown)))))
+              (incf col (strip-ansi-length shown)))))
         (when (zerop row)
           (setf first-row-end-col col))
         (set-ansi nil)
@@ -1150,24 +1159,16 @@ Returns (values frame-string new-cursor-row)."
                  (editor-state-search-query ed) esc
                  (or (editor-state-search-match ed) "(no match)"))
          (setf extra-rows 1))
-        ((editor-state-completions ed)
-         (let* ((cands (glish.complete:completion-candidates (editor-state-completions ed)))
-                (shown (subseq cands 0 (min (length cands) 16)))
-                (sel (editor-state-comp-index ed))
-                (col-w (min 28 (+ 2 (reduce #'max shown :key #'length :initial-value 8))))
-                (per-row (max 1 (floor (max 40 cols) col-w))))
-           (format out "~C~C" #\Return #\Newline)
-           (setf extra-rows 1)
-           (loop for item in shown
-                 for idx from 0
-                 do (when (and (> idx 0) (zerop (mod idx per-row)))
-                      (format out "~C~C" #\Return #\Newline)
-                      (incf extra-rows))
-                    (if (= idx sel)
-                        (format out "~C[7m~VA~C[0m" esc col-w item esc)
-                        (format out "~VA" col-w item)))
-           (when (> (length cands) (length shown))
-             (format out " ~C[90m(+~D more)~C[0m" esc (- (length cands) (length shown)) esc)))))
+        ((editor-completions ed)
+         (let ((lines (completion-panel-lines (editor-completions ed) (editor-state-comp-index ed)
+                                              cols (- rows total-rows))))
+           (when lines
+             (setf extra-rows (length lines)
+                   panel (make-panel :result (editor-completions ed) :cols cols :rows rows
+                                     :offset (- total-rows cur-row 1) :lines lines))
+             ;; Reserve room by scrolling *before* saving the editing cursor.
+             ;; A saved absolute position would otherwise be wrong near the bottom.
+             (dotimes (i extra-rows) (format out "~C~C" #\Return #\Newline))))))
       ;; Reposition cursor back to (cur-row, cur-col)
       (let ((bottom-row (+ (1- total-rows) extra-rows)))
         (when (> bottom-row cur-row)
@@ -1175,8 +1176,9 @@ Returns (values frame-string new-cursor-row)."
       (format out "~C" #\Return)
       (when (> cur-col 0)
         (format out "~C[~DC" esc cur-col))
+      (when panel (draw-panel out panel))
       (format out "~C[?25h" esc))
-    (values (get-output-stream-string out) cur-row)))
+    (values (get-output-stream-string out) cur-row panel)))
 
 ;;; Interactive TTY Loop
 
@@ -1195,7 +1197,8 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
          (sig-fd (glish.posix:signal-fd))
          (esc (code-char 27))
          (pending (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-         (prev-row 0))
+         (prev-row 0)
+         (prev-panel nil))
     (flet ((compute-prompt ()
              (let ((vi-tag (when (eq (editor-state-mode ed) :vi)
                              (if (eq (editor-state-vi-state ed) :normal) "[N]" "[I]"))))
@@ -1208,12 +1211,9 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
                (glish.prompt:render-rprompt shell-state
                                             :lisp-mode-p (editor-state-lisp-mode-p ed)
                                             :jobs-count (length (glish.jobs:list-jobs)))))
-           (term-cols ()
-             (handler-case
-                 (multiple-value-bind (r c) (glish.posix:tty-size tty-fd)
-                   (declare (ignore r))
-                   (if (> c 0) c 80))
-               (error () 80))))
+           (term-size ()
+             (multiple-value-bind (r c) (ignore-errors (glish.posix:tty-size tty-fd))
+               (values (if (and r (plusp r)) r 24) (if (and c (plusp c)) c 80)))))
       (unwind-protect
            (progn
              ;; Enable bracketed paste + Kitty keyboard disambiguate mode
@@ -1227,12 +1227,16 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
                  (tty-write out-fd (format nil "~C[2J~C[H" esc esc))
                  (setf (editor-state-needs-clear-p ed) nil
                        prev-row 0))
-               (multiple-value-bind (frame new-row)
-                   (render-editor-frame ed (compute-prompt) (term-cols)
-                                        :prev-cursor-row prev-row
-                                        :rprompt-str (compute-rprompt))
-                 (tty-write out-fd frame)
-                 (setf prev-row new-row))
+               (multiple-value-bind (rows cols) (term-size)
+                 (multiple-value-bind (frame new-row panel)
+                     (render-editor-frame ed (compute-prompt) cols :rows rows
+                                          :prev-cursor-row prev-row :prev-panel prev-panel
+                                          :rprompt-str (compute-rprompt))
+                   (tty-write out-fd frame)
+                   (setf prev-row new-row prev-panel panel)
+                   ;; Never intercept Enter or arrows for an invisible menu.
+                   (when (and (editor-completions ed) (null panel))
+                     (clear-transient-ui ed))))
                (when (editor-state-done-p ed)
                  (return))
                ;; Wait for stdin or signal self-pipe
@@ -1269,7 +1273,7 @@ Returns (values text-or-nil status lisp-mode-p) where status is :OK, :EOF, or :A
              (setf (editor-state-completions ed) nil
                    (editor-state-search-mode-p ed) nil)
              (multiple-value-bind (frame new-row)
-                 (render-editor-frame ed (compute-prompt) (term-cols) :prev-cursor-row prev-row)
+                 (render-editor-frame ed (compute-prompt) (nth-value 1 (term-size)) :prev-cursor-row prev-row)
                (declare (ignore new-row))
                (tty-write out-fd frame))
              (tty-write out-fd (format nil "~C~C" #\Return #\Newline))

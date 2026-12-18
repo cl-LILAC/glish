@@ -60,6 +60,7 @@
 PARSE-DEFCMD-ARGS and returns (values exit-code value) or a single value."
   (name "" :type string)
   (doc nil :type (or null string))
+  (source nil :type (or null string))
   (positionals nil :type list)
   (options nil :type list)
   (rest-var nil :type symbol)
@@ -341,6 +342,7 @@ DEFCMD-ENTRY."
           `(setf (gethash ,cmd-name *defcmds*)
                  (make-defcmd-entry
                   :name ,cmd-name
+                  :source ,(package-name *package*)
                   :doc ,doc
                   :positionals (list ,@(mapcar #'positional-constructor-form positionals))
                   :options (list ,@(mapcar #'option-constructor-form options))
@@ -658,3 +660,36 @@ NAME that start with PREFIX.  NIL when NAME is not a registered command."
                (remove-if-not (lambda (candidate) (prefix-p prefix candidate)) candidates)
                :test #'string=)
               #'string<)))))
+
+(defun completion-option (entry spelling)
+  "Resolve long, negated and short option spellings, excluding automatic help."
+  (if (prefix-p "--" spelling)
+      (let ((name (subseq spelling 2)))
+        (or (find-long-option entry name) (negated-flag entry name)))
+      (when (= 2 (length spelling))
+        (find-short-option entry (char spelling 1)))))
+
+(defun completion-argument (entry words)
+  "Return the positional index, any pending value option and whether options
+are still allowed after WORDS. Never coerce or evaluate partially typed input."
+  (let ((index 0) (pending nil) (options-p t))
+    (dolist (word words)
+      (cond (pending (setf pending nil))
+            ((or (not options-p) (< (length word) 2)
+                 (char/= #\- (char word 0)) (negative-number-word-p entry word))
+             (incf index))
+            ((string= "--" word) (setf options-p nil))
+            ((prefix-p "--" word)
+             (unless (find #\= word)
+               (let ((opt (completion-option entry word)))
+                 (when (and opt (not (defcmd-option-flag-p opt)))
+                   (setf pending opt)))))
+            (t
+             ;; The first value-taking short option consumes the rest of its
+             ;; cluster, or the next word if there is nothing left.
+             (loop for i from 1 below (length word)
+                   for opt = (find-short-option entry (char word i))
+                   when (and opt (not (defcmd-option-flag-p opt)))
+                     do (when (= (1+ i) (length word)) (setf pending opt))
+                        (return)))))
+    (values index pending options-p)))

@@ -343,13 +343,16 @@ Returns (values delim-or-nil strip-tabs-p next-index)."
         (setf (char out pos) #\Newline)
         (incf pos)))))
 
-(defun run-noninteractive-stdin (state)
+(defun run-noninteractive-stdin (state &key prompt-p)
   "Line-oriented reader when stdin is piped/non-TTY.
 Tracks incremental lexical nesting per line so multi-line Lisp forms, quotes, parens,
 and heredocs avoid O(L^2) copying and re-parsing."
   (let ((acc-lines nil)
         (scan (make-stdin-scan-state)))
     (loop
+      (when prompt-p
+        (write-string (if acc-lines "... " "glish> "))
+        (finish-output))
       (let ((line (read-line *standard-input* nil :eof)))
         (when (eq line :eof)
           (return (glish.env:shell-last-status state)))
@@ -457,10 +460,13 @@ Returns (values mode rest-args login-p interactive-p)."
                (format t "glish ~A (SBCL ~A)~%" +version+ (lisp-implementation-version))
                0)
               (:repl
-               (let ((state (glish.env:make-shell-state)))
-                 (if (or interactive-p (glish.posix:isa-tty-p 0))
+               (let* ((state (glish.env:make-shell-state))
+                      (tty (and (glish.posix:isa-tty-p 0) (glish.posix:isa-tty-p 1))))
+                 (if (and tty (not (string-equal "dumb" (glish.env:shell-var state "TERM"))))
                      (run-interactive-repl state)
-                     (run-noninteractive-stdin state))))
+                     (progn
+                       (when (or tty interactive-p) (load-user-init-file))
+                       (run-noninteractive-stdin state :prompt-p tty)))))
               (:command
                (if (null (first rest-args))
                    (progn

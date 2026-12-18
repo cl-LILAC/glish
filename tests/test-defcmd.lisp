@@ -128,11 +128,8 @@ Returns a plist (:name :code :value :out :err)."
 ;;; ------------------------------------------------------------------
 ;;; Tests
 
-(defun run-defcmd-tests ()
-  (setf *pass-count* 0 *fail-count* 0)
-  (format t "~&=== glish defcmd Tests ===~%")
-  (install-test-commands)
-
+;; Keep individual compiler components small for make test's 256 MiB SBCL heap.
+(defun test-positionals ()
   ;; 1. Registry & entry structure
   (let ((e (find-defcmd "greet")))
     (check "find-defcmd by string" (typep e 'defcmd-entry))
@@ -186,8 +183,9 @@ Returns a plist (:name :code :value :out :err)."
   (check "lone - is a positional word" (equal (r-get (run "cat-files" "-") :files) '("-")))
   (let ((r (run "cat-files" "a" "-n" "b")))
     (check "options interleave with &rest words"
-           (and (equal (r-get r :files) '("a" "b")) (eq (r-get r :number) t))))
+           (and (equal (r-get r :files) '("a" "b")) (eq (r-get r :number) t)))))
 
+(defun test-option-values ()
   ;; 4. Boolean flags
   (check "--loud sets T" (eq (r-get (run "greet" "World" "--loud") :loud) t))
   (check "-l sets T" (eq (r-get (run "greet" "World" "-l") :loud) t))
@@ -245,8 +243,9 @@ Returns a plist (:name :code :value :out :err)."
          (let ((r (run "greet" "--" "--loud")))
            (and (equal (r-get r :name) "--loud") (null (r-get r :loud)))))
   (check "-- then --help is a word, not help"
-         (equal (r-get (run "cat-files" "--" "--help") :files) '("--help")))
+         (equal (r-get (run "cat-files" "--" "--help") :files) '("--help"))))
 
+(defun test-help-and-results ()
   ;; 8. Help
   (let ((r (run "greet" "--help")))
     (check "--help exits 0 with NIL value" (and (eql (r-code r) 0) (null (r-value r))))
@@ -324,8 +323,9 @@ Returns a plist (:name :code :value :out :err)."
                  (call-defcmd "just-number" '()
                               :out-stream (make-broadcast-stream)
                               :err-stream (make-broadcast-stream)))
-                '(0 42)))
+                '(0 42))))
 
+(defun test-parsing-and-completions ()
   ;; 11. parse-defcmd-args directly
   (let ((e (find-defcmd "greet")))
     (check "parse -h -> :help" (eq (parse-defcmd-args e '("-h")) :help))
@@ -397,8 +397,16 @@ Returns a plist (:name :code :value :out :err)."
     (check "&optional unsupported" (rejects-p '(defcmd bad (&optional x))))
     (check "dangling &rest rejected" (rejects-p '(defcmd bad (&rest))))
     (check "two &rest variables rejected" (rejects-p '(defcmd bad (&rest a b))))
-    (check "NIL command name rejected" (rejects-p '(defcmd nil ()))))
+    (check "NIL command name rejected" (rejects-p '(defcmd nil ())))))
 
+(defun run-defcmd-tests ()
+  (setf *pass-count* 0 *fail-count* 0)
+  (format t "~&=== glish defcmd Tests ===~%")
+  (install-test-commands)
+  (test-positionals)
+  (test-option-values)
+  (test-help-and-results)
+  (test-parsing-and-completions)
   (format t "defcmd tests: ~D passed, ~D failed~%" *pass-count* *fail-count*)
   (zerop *fail-count*))
 

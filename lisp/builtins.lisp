@@ -15,10 +15,17 @@
     (maphash (lambda (k v) (declare (ignore v)) (push k names)) *builtins*)
     (sort names #'string<)))
 
-(defmacro define-builtin (name (args-var state-var) &body body)
-  (let ((name-str (if (stringp name) name (string-downcase (symbol-name name)))))
-    `(setf (gethash ,name-str *builtins*)
+(defvar *builtin-usage* (make-hash-table :test #'equal))
+
+(defmacro define-builtin (name (args-var state-var &optional usage) &body body)
+  "Register a builtin with optional shell argument syntax and a docstring."
+  (let ((name-str (if (stringp name) name (string-downcase (symbol-name name))))
+        (doc (when (and (rest body) (stringp (first body))) (pop body))))
+    `(setf (gethash ,name-str *builtin-usage*)
+           ,(if usage (format nil "~A ~A" name-str usage) name-str)
+           (gethash ,name-str *builtins*)
            (lambda (,args-var ,state-var)
+             ,@(when doc (list doc))
              (declare (ignorable ,args-var ,state-var))
              (block nil
                ,@body)))))
@@ -31,9 +38,15 @@
 
 ;;; Basic builtins
 
-(define-builtin "true" (args state) 0)
-(define-builtin ":" (args state) 0)
-(define-builtin "false" (args state) 1)
+(define-builtin "true" (args state)
+  "Return success."
+  0)
+(define-builtin ":" (args state)
+  "Ignore arguments and return success."
+  0)
+(define-builtin "false" (args state)
+  "Return failure."
+  1)
 
 (defun octal-digit-val (c)
   (and c (char<= #\0 c #\7) (- (char-code c) (char-code #\0))))
@@ -84,7 +97,8 @@
                        (write-char c out)
                        (incf i))))))))
 
-(define-builtin "echo" (args state)
+(define-builtin "echo" (args state "[-n] [-e|-E] [WORD...]")
+  "Print words separated by spaces. Use -n to omit the newline."
   (let ((newline-p t)
         (escape-p nil)
         (rest args))
@@ -108,7 +122,8 @@
       (finish-output s))
     0))
 
-(define-builtin "printf" (args state)
+(define-builtin "printf" (args state "FORMAT [ARG...]")
+  "Print arguments using a format string."
   (when (null args)
     (return-from nil 0))
   (let* ((fmt (unescape-backslash-string (first args)))
@@ -153,11 +168,13 @@
     0))
 
 (define-builtin "pwd" (args state)
+  "Print the current working directory."
   (write-line (shell-cwd state) (out-stream))
   (finish-output (out-stream))
   0)
 
-(define-builtin "cd" (args state)
+(define-builtin "cd" (args state "[DIR|-]")
+  "Change directory. Use - for the previous directory or omit DIR for HOME."
   (let* ((target (cond
                    ((null args) (or (shell-var state "HOME") "/"))
                    ((string= (first args) "-")
@@ -183,7 +200,8 @@
 
 ;;; Environment & scope builtins
 
-(define-builtin "export" (args state)
+(define-builtin "export" (args state "[NAME[=VALUE]...]")
+  "List the environment or export variables to child processes."
   (if (null args)
       (progn
         (dolist (entry (sort (exported-env-list state) #'string<))
@@ -198,7 +216,8 @@
                   (export-shell-var state arg)))))
         0)))
 
-(define-builtin "unset" (args state)
+(define-builtin "unset" (args state "[-f|-v] NAME...")
+  "Remove shell functions (-f) or variables (-v)."
   (let ((func-mode nil))
     (dolist (arg args)
       (cond
@@ -208,7 +227,8 @@
         (t (unset-shell-var state arg))))
     0))
 
-(define-builtin "local" (args state)
+(define-builtin "local" (args state "NAME[=VALUE]...")
+  "Declare variables local to the current function."
   (handler-case
       (progn
         (dolist (arg args)
@@ -221,7 +241,8 @@
       (format (err-stream) "glish: ~A~%" e)
       1)))
 
-(define-builtin "alias" (args state)
+(define-builtin "alias" (args state "[NAME[=COMMAND]...]")
+  "Define aliases or show their expansions."
   (if (null args)
       (let ((pairs nil))
         (maphash (lambda (k v) (push (cons k v) pairs)) (shell-aliases state))
@@ -240,7 +261,8 @@
                         (format (err-stream) "glish: alias: ~A: not found~%" arg)
                         (setf status 1))))))))))
 
-(define-builtin "unalias" (args state)
+(define-builtin "unalias" (args state "NAME...|-a")
+  "Remove named aliases or all aliases with -a."
   (dolist (arg args)
     (if (string= arg "-a")
         (clrhash (shell-aliases state))
@@ -249,7 +271,8 @@
 
 ;;; Control flow builtins
 
-(define-builtin "exit" (args state)
+(define-builtin "exit" (args state "[STATUS]")
+  "Exit the shell with the given status."
   (let ((code (if args
                   (or (ignore-errors (parse-integer (first args))) 2)
                   (shell-last-status state))))
@@ -258,24 +281,28 @@
     (signal 'glish.eval:shell-exit-signal :code code)
     code))
 
-(define-builtin "return" (args state)
+(define-builtin "return" (args state "[STATUS]")
+  "Return from the current function."
   (let ((code (if args
                   (or (ignore-errors (parse-integer (first args))) 2)
                   (shell-last-status state))))
     (signal 'glish.eval:shell-return-signal :code code)
     code))
 
-(define-builtin "break" (args state)
+(define-builtin "break" (args state "[N]")
+  "Exit N enclosing loops (default one)."
   (let ((n (if args (max 1 (or (ignore-errors (parse-integer (first args))) 1)) 1)))
     (signal 'glish.eval:shell-break-signal :levels n)
     0))
 
-(define-builtin "continue" (args state)
+(define-builtin "continue" (args state "[N]")
+  "Start the next iteration of an enclosing loop."
   (let ((n (if args (max 1 (or (ignore-errors (parse-integer (first args))) 1)) 1)))
     (signal 'glish.eval:shell-continue-signal :levels n)
     0))
 
-(define-builtin "shift" (args state)
+(define-builtin "shift" (args state "[N]")
+  "Discard the first N positional arguments (default one)."
   (let* ((n (if args (or (ignore-errors (parse-integer (first args))) 1) 1))
          (params (shell-positional-params state)))
     (if (or (< n 0) (> n (length params)))
@@ -284,7 +311,8 @@
           (setf (shell-positional-params state) (nthcdr n params))
           0))))
 
-(define-builtin "set" (args state)
+(define-builtin "set" (args state "[-e|+e] [-o|+o OPTION] [-- ARG...]")
+  "Set positional arguments or shell options (pipefail, vi, emacs)."
   (let ((rest args))
     (loop while rest
           do (let ((a (first rest)))
@@ -410,10 +438,12 @@
       (declare (ignore rest))
       val)))
 
-(define-builtin "test" (args state)
+(define-builtin "test" (args state "EXPRESSION")
+  "Test a file, string or numeric condition."
   (if (eval-test-expr args state) 0 1))
 
-(define-builtin "[" (args state)
+(define-builtin "[" (args state "EXPRESSION ]")
+  "Test a file, string or numeric condition."
   (unless (and args (string= (car (last args)) "]"))
     (format (err-stream) "glish: [: missing ']'~%")
     (return-from nil 2))
@@ -587,11 +617,13 @@
               (gethash name (path-cache-commands refreshed)))))))
 
 (define-builtin "rehash" (args state)
+  "Rebuild the executable cache from PATH."
   (invalidate-path-cache)
   (ensure-path-cache state)
   0)
 
-(define-builtin "type" (args state)
+(define-builtin "type" (args state "NAME...")
+  "Show how each command name resolves."
   (let ((status 0))
     (dolist (name args status)
       (cond
@@ -609,7 +641,8 @@
                  (format (err-stream) "glish: type: ~A: not found~%" name)
                  (setf status 1)))))))))
 
-(define-builtin "which" (args state)
+(define-builtin "which" (args state "NAME...")
+  "Find executables on PATH."
   (let ((status 0))
     (dolist (name args status)
       (let ((found (find-in-path name state)))
@@ -617,7 +650,8 @@
             (write-line found (out-stream))
             (setf status 1))))))
 
-(define-builtin "eval" (args state)
+(define-builtin "eval" (args state "WORD...")
+  "Join words and evaluate them as shell input."
   (if (null args)
       0
       (glish.eval:eval-string (format nil "~{~A~^ ~}" args) state)))
@@ -648,8 +682,12 @@
         (format (err-stream) "glish: source: ~A: ~A~%" file e)
         1))))
 
-(define-builtin "source" (args state) (builtin-source-impl args state))
-(define-builtin "." (args state) (builtin-source-impl args state))
+(define-builtin "source" (args state "FILE [ARG...]")
+  "Run a Glish script in the current shell."
+  (builtin-source-impl args state))
+(define-builtin "." (args state "FILE [ARG...]")
+  "Run a Glish script in the current shell."
+  (builtin-source-impl args state))
 
 ;;; bash-source: Legacy Bash compatibility bridge (runs real bash, imports env + cwd delta)
 
@@ -665,7 +703,7 @@
       (push (subseq str start) recs))
     (nreverse recs)))
 
-(define-builtin "bash-source" (args state)
+(define-builtin "bash-source" (args state "FILE [ARG...]")
   "Source a real GNU Bash script in /bin/bash and import resulting env + cwd changes into glish."
   (when (null args)
     (format (err-stream) "glish: bash-source: filename argument required~%")
@@ -737,7 +775,8 @@
 
 ;;; Job control builtins (jobs, fg, bg, wait, kill)
 
-(define-builtin "jobs" (args state)
+(define-builtin "jobs" (args state "[-l|-p]")
+  "List jobs with details (-l) or process group IDs (-p)."
   (glish.jobs:reap-jobs)
   (let ((pids-only (member "-p" args :test #'string=))
         (long-p (member "-l" args :test #'string=))
@@ -760,13 +799,16 @@
     (finish-output s)
     0))
 
-(define-builtin "fg" (args state)
+(define-builtin "fg" (args state "[%JOB]")
+  "Resume a job in the foreground."
   (glish.jobs:continue-job-foreground (first args) :err-stream (err-stream)))
 
-(define-builtin "bg" (args state)
+(define-builtin "bg" (args state "[%JOB]")
+  "Resume a job in the background."
   (glish.jobs:continue-job-background (first args) :err-stream (err-stream)))
 
-(define-builtin "wait" (args state)
+(define-builtin "wait" (args state "[PID|%JOB...]")
+  "Wait for the given jobs or all background jobs."
   (if (null args)
       (glish.jobs:wait-for-job-spec nil)
       (let ((rc 0))
@@ -791,7 +833,8 @@
       ((string= s "TSTP") glish.posix:+sigtstp+)
       (t nil))))
 
-(define-builtin "kill" (args state)
+(define-builtin "kill" (args state "[-SIGNAL|-s SIGNAL] PID|%JOB...")
+  "Send a signal to processes or jobs (default TERM)."
   (when (null args)
     (format (err-stream) "glish: kill: usage: kill [-SIG] pid|%job...~%")
     (return-from nil 2))
@@ -820,7 +863,8 @@
             (format (err-stream) "glish: kill: ~A: ~A~%" tgt e)
             (setf rc 1)))))))
 
-(define-builtin "history" (args state)
+(define-builtin "history" (args state "[N]")
+  "Show the most recent N commands (default 50)."
   (let ((store glish.history::*active-history*)
         (s (out-stream)))
     (when store

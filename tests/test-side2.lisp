@@ -69,6 +69,28 @@
          (client (funcall (find-symbol "MAKE-CLIENT" s2) :transport tr :protocol :v2))
          (jhash (find-symbol "JHASH" s2))
          (jstr (find-symbol "JSON-STRINGIFY" s2)))
+    ;; Browse the real optional system with no client connected.
+    (flet ((item (input text)
+             (find text (glish.complete:completion-items
+                         (glish.complete:complete-input input (length input) nil))
+                   :key #'glish.complete:candidate-text :test #'equal)))
+      (let ((cmd (item "side2-se" "side2-sessions"))
+            (opt (item "side2-read --li" "--lines"))
+            (fn (item "λ(glish.side2:side2-r" "glish.side2:side2-read")))
+        (check "SIDE2 command metadata"
+               (and (eq :side2 (glish.complete:candidate-kind cmd))
+                    (search "SIDE2 sessions" (glish.complete:candidate-summary cmd))
+                    (member "--attention" (glish.complete:candidate-options cmd) :test #'equal)))
+        (check "SIDE2 flag metadata"
+               (and (eq :option (glish.complete:candidate-kind opt))
+                    (search "-n" (glish.complete:candidate-signature opt))
+                    (search "last N" (glish.complete:candidate-summary opt))))
+        (check "SIDE2 Lisp interface"
+               (and (search "session-id" (glish.complete:candidate-signature fn))
+                    (search "visible grid" (glish.complete:candidate-summary fn))))
+        (check "cl-side2 exports discoverable by operation"
+               (item ",(fleet-list-sess" "cl-side2:fleet-list-sessions"))
+        (check "no implicit client connection" (null (symbol-value sym-client)))))
     (funcall (find-symbol "CLIENT-CONNECT" s2) client)
     (funcall (find-symbol "CLIENT-POLL" s2) client 100)
     ;; Inject welcome + S2F2 grid frame + transcript entries

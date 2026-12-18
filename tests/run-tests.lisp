@@ -28,6 +28,7 @@
     (run-suite "test-eval.lisp"     "GLISH.TEST-EVAL"     "RUN-EVAL-TESTS")
     (run-suite "test-jobs.lisp"     "GLISH.TEST-JOBS"     "RUN-JOBS-TESTS")
     (run-suite "test-editor.lisp"   "GLISH.TEST-EDITOR"   "RUN-EDITOR-TESTS")
+    (run-suite "test-completion.lisp" "GLISH.TEST-COMPLETION" "RUN-COMPLETION-TESTS")
     (run-suite "test-polish.lisp"   "GLISH.TEST-POLISH"   "RUN-POLISH-TESTS")
     (run-suite "test-defcmd.lisp"   "GLISH.TEST-DEFCMD"   "RUN-DEFCMD-TESTS")
     (run-suite "test-restarts.lisp" "GLISH.TEST-RESTARTS" "RUN-RESTARTS-TESTS")

@@ -353,6 +353,15 @@
 (defpackage #:glish.complete
   (:use #:cl)
   (:export
+   #:candidate
+   #:candidate-text
+   #:candidate-kind
+   #:candidate-signature
+   #:candidate-summary
+   #:candidate-source
+   #:candidate-options
+   #:candidate-subcommands
+   #:completion-items
    #:completion-result
    #:make-completion-result
    #:completion-start
@@ -439,6 +448,7 @@
   (:export
    #:*defcmds*
    #:defcmd-entry
+   #:defcmd-entry-source
    #:defcmd-entry-name
    #:defcmd-entry-doc
    #:defcmd-entry-positionals
